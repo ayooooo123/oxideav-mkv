@@ -23,10 +23,13 @@ use oxideav_core::{
 };
 use oxideav_core::{Demuxer, ReadSeek};
 
-use crate::codec_id::{ACM_CODEC_ID, AcmFormat, VFW_CODEC_ID, from_matroska, pcm_from_matroska};
+use crate::codec_id::{
+    ACM_CODEC_ID, AcmFormat, VFW_CODEC_ID, from_matroska_track, pcm_from_matroska,
+    strip_compat_header,
+};
 use crate::ebml::{
-    VINT_UNKNOWN_SIZE, crc32_ieee, crc32_ieee_update, into_string, read_bytes, read_element_header,
-    read_float, read_int, read_uint, read_vint, skip,
+    VINT_UNKNOWN_SIZE, crc32_ieee_update, into_string, read_bytes, read_element_header,
+    read_float, read_int, read_string, read_uint, read_vint, skip,
 };
 use crate::ids;
 
@@ -99,12 +102,14 @@ pub fn open_resilient_typed(
 }
 
 fn open_typed_impl(
-    mut source: Box<dyn ReadSeek>,
+    source: Box<dyn ReadSeek>,
     codecs: &dyn CodecResolver,
     resilient: bool,
 ) -> Result<MkvDemuxer> {
-    let pos = source.stream_position()?;
-    let mut input = Box::new(ClusterReader::new(source, pos));
+    // Every read, seek and position query below goes through `BufInput`
+    // (windowed read-ahead, see `bufio`) wrapped by `ClusterReader`
+    // (streaming Cluster CRC-32 + bounded HTTP past-EOF semantics).
+    let mut input = Box::new(ClusterReader::new(source));
     // Validate EBML header.
     let hdr = read_element_header(&mut *input)?;
     if hdr.id != ids::EBML_HEADER {
@@ -312,6 +317,9 @@ fn open_typed_impl(
     );
     let mut cue_budget = Budget::new(MAX_CUE_BYTES, "MKV: Cues exceed their 48 MiB budget");
     let mut cues_cut = false;
+    // Where the packet walk starts when the Segment holds no Cluster yet
+    // and the pre-Cluster walk stopped short of the Segment end.
+    let mut park_at: Option<u64> = None;
 
     let mut seek_heads = 0usize;
     // What the scans past junk below may still read; see `MAX_RESYNC_BYTES`.
@@ -321,6 +329,15 @@ fn open_typed_impl(
         let e = match read_element_header(&mut *input) {
             Ok(e) => e,
             Err(err) => {
+                // A capture still being written (unknown-size Segment) may
+                // stop inside the header of its next Top-Level element:
+                // that is where the data ends so far, and the packet walk
+                // resumes from there once more has been written.
+                if !resilient && seg.size == VINT_UNKNOWN_SIZE && is_short_read(&err) {
+                    input.seek(SeekFrom::Start(walk_pos))?;
+                    park_at = Some(walk_pos);
+                    break;
+                }
                 if !is_damage(&err) {
                     return Err(err);
                 }
@@ -636,7 +653,8 @@ fn open_typed_impl(
     // I/O that wants the index anyway can opt in through
     // `MkvDemuxer::scan_for_cues`.
 
-    // Sort cues by (track, time) for stable lookup.
+    // Sort cues by (track, time) for stable lookup. The lists live as
+    // long as the demuxer: give back what their growth over-allocated.
     cues.sort_by(|a, b| a.track.cmp(&b.track).then(a.time.cmp(&b.time)));
 
     if tracks.is_empty() {
@@ -764,7 +782,9 @@ fn open_typed_impl(
                 }
                 codec_id = codecs.resolve_tag(&wf_ctx);
             }
-            codec_id.unwrap_or_else(|| from_matroska(&t.codec_id_string, &t.codec_private))
+            codec_id.unwrap_or_else(|| {
+                from_matroska_track(&t.codec_id_string, &t.codec_private, t.bit_depth)
+            })
         };
         let mut params = match t.track_type {
             ids::TRACK_TYPE_VIDEO => CodecParameters::video(codec_id.clone()),
@@ -792,12 +812,30 @@ fn open_typed_impl(
         //     config record.
         //   * `A_FLAC`: the CodecPrivate sometimes has a leading `"fLaC"`
         //     magic; our FLAC decoder expects metadata blocks only.
-        if t.codec_id_string == VFW_CODEC_ID {
-            if let Some(fcc) = crate::codec_id::vfw_fourcc(&t.codec_private) {
-                params.tag = Some(CodecTag::fourcc(&fcc));
-            }
-        } else if let Some(f) = &acm {
-            params.tag = Some(CodecTag::wave_format(f.format_tag));
+        //   * `A_MS/ACM`: the WAVEFORMATEX header (and the EXTENSIBLE
+        //     extension) wraps the codec's `cbSize` bytes.
+        // Capture compatibility header / VFW FourCC before moving `t.codec_private`.
+        let vfw_fcc = (t.codec_id_string == VFW_CODEC_ID)
+            .then(|| crate::codec_id::vfw_fourcc(&t.codec_private))
+            .flatten();
+        // The Win32 header that was in front of it stays reachable, so
+        // a remux can put it back (`nBlockAlign`, `biBitCount`, ...).
+        if let Some(head) = crate::codec_id::compat_header(&t.codec_id_string, &t.codec_private) {
+            params.options.insert(
+                crate::codec_id::COMPAT_HEADER_OPTION,
+                crate::codec_id::hex_encode(&head),
+            );
+        }
+        if t.codec_id_string == "V_UNCOMPRESSED"
+            && let Some(fourcc) = t
+                .uncompressed_fourcc_raw
+                .as_deref()
+                .filter(|f| f.len() == 4)
+        {
+            params.options.insert(
+                crate::codec_id::UNCOMPRESSED_FOURCC_OPTION,
+                crate::codec_id::hex_encode(fourcc),
+            );
         }
         let mut extradata = std::mem::take(&mut t.codec_private);
         if let Some(f) = acm.as_mut() {
@@ -816,12 +854,15 @@ fn open_typed_impl(
         // Stamp the compatibility-mode wire identity (the FourCC / the
         // wFormatTag as written), the way the AVI demuxer does, so a
         // consumer can tell which tunnelled codec an unclaimed track is.
-        if t.codec_id_string == VFW_CODEC_ID
-            && let Some(fcc) = crate::codec_id::vfw_fourcc(&t.codec_private)
-        {
+        if let Some(fcc) = vfw_fcc {
             params.tag = Some(CodecTag::fourcc(&fcc));
         } else if let Some(f) = &acm {
             params.tag = Some(CodecTag::wave_format(f.format_tag));
+        } else if crate::codec_id::keeps_codec_id_tag(&t.codec_id_string) {
+            // CodecIDs that say more than the codec id does (the WebM
+            // WebVTT Block layout and kind, the MPEG-4 Part 2 profile)
+            // stay readable, and a remux writes them back.
+            params.tag = Some(CodecTag::matroska(t.codec_id_string.clone()));
         }
         if t.track_type == ids::TRACK_TYPE_AUDIO {
             params.sample_rate = Some(t.sample_rate.round() as u32);
@@ -1001,6 +1042,33 @@ fn open_typed_impl(
     // Tags elements and use the new values instead") can swap them in one
     // cut without touching Info- / Chapters- / Attachments-derived entries.
     let tag_metadata_len = metadata.len() - metadata_len_before_tags;
+
+    // Priming and pre-roll (RFC 9559 §5.1.4.1.25 / §5.1.4.1.26) in the
+    // flat metadata view, for consumers behind the `Demuxer` trait:
+    // `CodecDelay` is how much decoded output at the start of the track
+    // is not to be presented, `SeekPreRoll` how much has to be decoded
+    // after a seek before output is valid. Only values the file states
+    // (and that are not zero) are listed.
+    for (t, stream) in tracks.iter().zip(streams.iter()) {
+        let idx = stream.index;
+        if let Some(delay) = t.codec_timing_raw.0.filter(|&d| d > 0) {
+            metadata.push((format!("track:{idx}:codec_delay_ns"), delay.to_string()));
+            if let Some(samples) = stream
+                .params
+                .sample_rate
+                .filter(|&r| r > 0)
+                .map(|r| ns_to_samples(delay, r))
+            {
+                metadata.push((format!("track:{idx}:priming_samples"), samples.to_string()));
+            }
+        }
+        if let Some(pre_roll) = t.codec_timing_raw.1.filter(|&d| d > 0) {
+            metadata.push((
+                format!("track:{idx}:seek_pre_roll_ns"),
+                pre_roll.to_string(),
+            ));
+        }
+    }
 
     // Resolve each track's `TrackOperation` (RFC 9559 §5.1.4.1.30): map the
     // raw `TrackPlaneUID` / `TrackJoinUID` references onto stream indices via
@@ -1383,6 +1451,8 @@ fn open_typed_impl(
                         display_width,
                         display_height,
                         display_unit: unit,
+                        display_width_explicit: (dw_raw != 0).then_some(dw_raw),
+                        display_height_explicit: (dh_raw != 0).then_some(dh_raw),
                     }
                 })
         })
@@ -1408,7 +1478,7 @@ fn open_typed_impl(
     // (the reader is parked at the Segment end), and `seek_to` fails
     // with `Error::Unsupported` since there is nothing to land on.
     input.seek(SeekFrom::Start(
-        first_cluster_offset.unwrap_or(segment_data_end),
+        first_cluster_offset.or(park_at).unwrap_or(segment_data_end),
     ))?;
 
     // Segment\Info\Duration is in Matroska timecode ticks (timecode_scale ns
@@ -1433,6 +1503,7 @@ fn open_typed_impl(
         track_number_by_index,
         segment_data_start,
         segment_data_end,
+        segment_unknown_size: seg.size == VINT_UNKNOWN_SIZE,
         cluster_state: ClusterState::Idle,
         out_queue: std::collections::VecDeque::new(),
         metadata,
@@ -1508,6 +1579,41 @@ fn open_typed_impl(
         edition_uid_to_index,
         tag_metadata_len,
         tags_charge: MAX_TAGS_BYTES as usize - tag_budget.left(),
+        segment_index: 0,
+        segments: vec![SegmentRecord {
+            document_offset: 0,
+            data_offset: segment_data_start,
+            unknown_size: seg.size == VINT_UNKNOWN_SIZE,
+            timestamp_scale_ns: timecode_scale_ns,
+            start_ns: 0,
+            duration_ns: (info.duration.is_finite() && info.duration > 0.0)
+                .then_some((info.duration * timecode_scale_ns as f64) as u64),
+            track_map: tracks
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.number, Some(i as u32)))
+                .collect(),
+        }],
+        chain: None,
+        first_segment: None,
+        chain_refused_at: None,
+        stream_track_identity: tracks
+            .iter()
+            .map(|t| (t.codec_id_string.clone(), t.track_type))
+            .collect(),
+        default_duration_ns: tracks
+            .iter()
+            .map(|t| t.timing_raw.default_duration.filter(|&d| d > 0))
+            .collect(),
+        max_end_out: 0,
+        stream_params_generation: 0,
+        incomplete_tail: None,
+        cluster_map: std::collections::BTreeMap::new(),
+        walk_cluster: None,
+        walk_log: Vec::new(),
+        walk_contiguous: false,
+        timestamps_as_written: false,
+        seek_precision: SeekPrecision::default(),
     };
     demuxer.layouts_from_first_frames();
     Ok(demuxer)
@@ -1558,6 +1664,11 @@ pub enum DamageKind {
     /// — the walk scanned forward and resumed at the next recognisable
     /// Top-Level element ID.
     GarbageData,
+    /// A `SimpleBlock` or `BlockGroup` whose element was whole but whose
+    /// contents do not parse (a lace whose sizes overrun the Block, a
+    /// truncated Block header, a malformed child). Only that Block was
+    /// dropped; the walk went on with the next element of the Cluster.
+    DamagedBlock,
     /// A corrupt element inside the Cluster stream made `next_packet`
     /// resynchronise on a later Top-Level element (usually the next
     /// `Cluster` — the resynchronisation unit RFC 9559 §5.1.3.2
@@ -2294,20 +2405,28 @@ fn scan_top_level_within(
     end: u64,
     budget: &mut u64,
 ) -> Result<Resync> {
-    const CHUNK: usize = 64 * 1024;
+    // The scan looks at a little first and doubles what it takes each
+    // time it finds nothing: in a stretch of dense damage the next
+    // recovery point is usually a few bytes on, and a scan that pulled a
+    // full-size chunk for each one would read the input thousands of
+    // times over.
+    const FIRST_CHUNK: usize = 512;
+    const MAX_CHUNK: usize = 64 * 1024;
     if from >= end {
         return Ok(Resync::Nothing);
     }
     let mut base = from;
-    let mut buf = vec![0u8; CHUNK];
+    let mut chunk = FIRST_CHUNK;
+    let mut buf = vec![0u8; chunk];
     // 3-byte carry so a candidate ID straddling two chunks is still seen.
     let mut carry: Vec<u8> = Vec::new();
     while base < end {
         if *budget == 0 {
             return Ok(Resync::Spent);
         }
+        buf.resize(chunk, 0);
         let want = ((end - base) as usize)
-            .min(CHUNK - carry.len())
+            .min(chunk - carry.len())
             .min(usize::try_from(*budget).unwrap_or(usize::MAX));
         r.seek(SeekFrom::Start(base))?;
         let mut filled = 0usize;
@@ -2349,6 +2468,7 @@ fn scan_top_level_within(
         let keep = window_len.min(3);
         carry = buf[window_len - keep..window_len].to_vec();
         base = window_start + window_len as u64;
+        chunk = (chunk * 2).min(MAX_CHUNK);
     }
     Ok(Resync::Nothing)
 }
@@ -2431,6 +2551,17 @@ const CLUSTER_CHILD_IDS: [u32; 12] = [
 
 /// Number of leading Cluster children the in-window vet walks.
 const PROBE_VET_CHILDREN: usize = 8;
+
+/// Most Clusters the Cues-less seek remembers (about 3 MiB of map).
+const MAX_CLUSTER_MAP: usize = 65_536;
+
+/// A Cluster the demuxer has seen: where it is, and the (Timestamp,
+/// offset) of the next Cluster when the two were found back to back.
+#[derive(Clone, Copy, Debug)]
+struct KnownCluster {
+    at: ClusterProbe,
+    successor: Option<(u64, u64)>,
+}
 
 /// One confirmed `Cluster` located by a bisection probe.
 #[derive(Clone, Copy, Debug)]
@@ -2715,6 +2846,72 @@ fn probe_cluster_from(
         chunk = (chunk * 2).min(PROBE_CHUNK_MAX);
     }
     Ok(None)
+}
+
+/// What follows a Cluster, as [`walk_to_successor`] found it.
+enum Successor {
+    /// The next Cluster.
+    Cluster(ClusterProbe),
+    /// Nothing before the limit: the Cluster is the last one there.
+    Nothing,
+    /// The walk met something it could not step over.
+    Unknown,
+}
+
+/// Most elements [`walk_to_successor`] steps over.
+const SUCCESSOR_WALK_BUDGET: usize = 65_536;
+
+/// Find the Cluster after `lo` by stepping over `lo`'s children — each
+/// one a header read and a hop over its body — instead of searching
+/// `lo`'s bytes for a Cluster ID. For an unknown-size Cluster that is
+/// the difference between a few hundred small reads and reading the
+/// whole Cluster. Top-Level elements between the two Clusters are
+/// stepped over as well. `limit` bounds the walk (a Cluster starting at
+/// or past it is not looked at).
+fn walk_to_successor(
+    r: &mut dyn ReadSeek,
+    lo: ClusterProbe,
+    limit: u64,
+    end: u64,
+    tolerate_overrun: bool,
+) -> Result<Successor> {
+    r.seek(SeekFrom::Start(lo.offset))?;
+    let Ok(head) = read_element_header(&mut *r) else {
+        return Ok(Successor::Unknown);
+    };
+    if head.id != ids::CLUSTER {
+        return Ok(Successor::Unknown);
+    }
+    let mut pos = r.stream_position()?;
+    if head.size != VINT_UNKNOWN_SIZE {
+        pos = pos.saturating_add(head.size);
+    }
+    for _ in 0..SUCCESSOR_WALK_BUDGET {
+        if pos >= limit.min(end) {
+            return Ok(Successor::Nothing);
+        }
+        r.seek(SeekFrom::Start(pos))?;
+        let Ok(e) = read_element_header(&mut *r) else {
+            return Ok(Successor::Unknown);
+        };
+        if e.id == ids::CLUSTER {
+            return Ok(
+                match vet_cluster_via_reader(r, pos, end, tolerate_overrun)? {
+                    Some(c) => Successor::Cluster(c),
+                    None => Successor::Unknown,
+                },
+            );
+        }
+        if e.size == VINT_UNKNOWN_SIZE {
+            return Ok(Successor::Unknown);
+        }
+        let body = r.stream_position()?;
+        match body.checked_add(e.size) {
+            Some(next) if next <= end => pos = next,
+            _ => return Ok(Successor::Unknown),
+        }
+    }
+    Ok(Successor::Unknown)
 }
 
 /// Byte offset at which an interpolated Cues-less seek probe starts.
@@ -3264,46 +3461,96 @@ fn validate_top_level_crc(
     body_start: u64,
     body_end: u64,
 ) -> Result<Option<CrcStatus>> {
-    let len = body_end.saturating_sub(body_start);
-    // A CRC-32 child is 2 header bytes (id 0xBF + size 0x84) + 4 value
-    // bytes. Anything shorter cannot carry one.
-    if len < 6 {
-        r.seek(SeekFrom::Start(body_start))?;
+    let Some(child) = peek_crc_child(r, body_start, body_end)? else {
         return Ok(None);
-    }
-    // The first child's ID, a size VINT of at most 8 octets and a 4-octet
-    // value fit in 13 octets.
-    let mut head = [0u8; 13];
-    let head_len = len.min(head.len() as u64) as usize;
-    r.seek(SeekFrom::Start(body_start))?;
-    r.read_exact(&mut head[..head_len])?;
-    let mut cur = std::io::Cursor::new(&head[..head_len]);
-    let is_crc = matches!(read_vint(&mut cur, true), Ok((id, _)) if id == ids::CRC32 as u64)
-        // A CRC-32 element is fixed at 4 bytes; a different size is
-        // malformed — treat as "no CRC to check" rather than erroring.
-        && matches!(read_vint(&mut cur, false), Ok((4, _)));
-    let header_len = cur.position() as usize;
-    if !is_crc || header_len + 4 > head_len {
-        r.seek(SeekFrom::Start(body_start))?;
-        return Ok(None);
-    }
-    let value = &head[header_len..header_len + 4];
-    let stored = u32::from_le_bytes([value[0], value[1], value[2], value[3]]);
-    let mut computed = crc32_ieee(&head[header_len + 4..head_len]);
-    let mut chunk = [0u8; 16 * 1024];
-    let mut pos = body_start + head_len as u64;
-    while pos < body_end {
-        let n = (body_end - pos).min(chunk.len() as u64) as usize;
-        r.read_exact(&mut chunk[..n])?;
-        computed = crc32_ieee_update(computed, &chunk[..n]);
-        pos += n as u64;
-    }
+    };
+    let computed = hash_range(r, child.data_start, body_end);
+    // Always rewind for the caller, whatever the outcome.
     r.seek(SeekFrom::Start(body_start))?;
     Ok(Some(CrcStatus {
         element_id,
-        stored,
-        computed,
+        stored: child.stored,
+        computed: computed?,
     }))
+}
+
+/// A leading `CRC-32` child (RFC 8794 §11.3.1) of a master element.
+struct CrcChild {
+    /// The value stored in it.
+    stored: u32,
+    /// Where the data it covers starts: the byte after the child.
+    data_start: u64,
+}
+
+/// Look at the first child of the master whose body is
+/// `[body_start, body_end)`: is it a `CRC-32` element? Reads at most 16
+/// bytes — a master without one (most Clusters) costs nothing more — and
+/// leaves the reader at `body_start`.
+fn peek_crc_child(
+    r: &mut dyn ReadSeek,
+    body_start: u64,
+    body_end: u64,
+) -> Result<Option<CrcChild>> {
+    let len = body_end.saturating_sub(body_start);
+    r.seek(SeekFrom::Start(body_start))?;
+    // A CRC-32 child is 2 header bytes (id 0xBF + size 0x84) + 4 value
+    // bytes. Anything shorter cannot carry one.
+    if len < 6 {
+        return Ok(None);
+    }
+    let mut head = [0u8; 16];
+    let want = len.min(head.len() as u64) as usize;
+    let got = read_fully(r, &mut head[..want]);
+    r.seek(SeekFrom::Start(body_start))?;
+    let head = &head[..got];
+    let mut cur = std::io::Cursor::new(head);
+    let Ok((id, _)) = read_vint(&mut cur, true) else {
+        return Ok(None);
+    };
+    if id != ids::CRC32 as u64 {
+        return Ok(None);
+    }
+    // A CRC-32 element is fixed at 4 bytes; a different size is
+    // malformed — treat as "no CRC to check" rather than erroring.
+    let Ok((4, _)) = read_vint(&mut cur, false) else {
+        return Ok(None);
+    };
+    let at = cur.position() as usize;
+    let Some(value) = head.get(at..at + 4) else {
+        return Ok(None);
+    };
+    if at as u64 + 4 > len {
+        return Ok(None);
+    }
+    Ok(Some(CrcChild {
+        stored: u32::from_le_bytes([value[0], value[1], value[2], value[3]]),
+        data_start: body_start + at as u64 + 4,
+    }))
+}
+
+/// IEEE CRC-32 of the input bytes `[start, end)`, read in pieces — the
+/// range is never held in memory. A range the input cannot supply in
+/// full is an error.
+fn hash_range(r: &mut dyn ReadSeek, start: u64, end: u64) -> Result<u32> {
+    r.seek(SeekFrom::Start(start))?;
+    let mut crc = crate::ebml::Crc32::new();
+    let mut left = end.saturating_sub(start);
+    // Whole-window pieces are read straight from the input (no
+    // read-ahead past the range, which the caller is about to leave).
+    let mut buf = vec![0u8; 64 * 1024];
+    while left > 0 {
+        let want = left.min(buf.len() as u64) as usize;
+        let got = read_fully(r, &mut buf[..want]);
+        crc.update(&buf[..got]);
+        left -= got as u64;
+        if got < want {
+            return Err(Error::from(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("EBML: element ends {left} bytes past the input (CRC-32 check)"),
+            )));
+        }
+    }
+    Ok(crc.finish())
 }
 
 #[derive(Default)]
@@ -5184,6 +5431,18 @@ impl BlockGroupMeta {
         self.discard_padding
     }
 
+    /// `DiscardPadding` as samples to trim at `sample_rate` (nearest):
+    /// `(from the start, from the end)` of the Block's decoded output —
+    /// a positive element value pads the end, a negative one the start
+    /// (§5.1.3.5.7). `(0, 0)` when the element is absent.
+    pub fn trim_samples(&self, sample_rate: u32) -> (u64, u64) {
+        match self.discard_padding {
+            Some(ns) if ns > 0 => (0, ns_to_samples(ns as u64, sample_rate)),
+            Some(ns) if ns < 0 => (ns_to_samples(ns.unsigned_abs(), sample_rate), 0),
+            _ => (0, 0),
+        }
+    }
+
     /// `BlockVirtual` (RFC 9559 Appendix A.3) — the verbatim bytes of a
     /// reclaimed data-less Block stored where the real Block would be in
     /// display order. `None` when the `BlockGroup` has no `BlockVirtual`
@@ -5955,6 +6214,18 @@ impl TrackCodecTiming {
         self.seek_pre_roll_explicit
     }
 
+    /// `CodecDelay` as a number of samples at `sample_rate` (nearest) —
+    /// the decoded samples at the start of the track that are not to be
+    /// presented (the encoder's priming).
+    pub fn priming_samples(&self, sample_rate: u32) -> u64 {
+        ns_to_samples(self.codec_delay(), sample_rate)
+    }
+
+    /// `SeekPreRoll` as a number of samples at `sample_rate` (nearest).
+    pub fn seek_pre_roll_samples(&self, sample_rate: u32) -> u64 {
+        ns_to_samples(self.seek_pre_roll(), sample_rate)
+    }
+
     /// `true` when this track carried neither element — i.e. both `CodecDelay`
     /// and `SeekPreRoll` were absent on disk. In that state the record carries
     /// no information beyond the materialised `0` defaults; a track that
@@ -6665,9 +6936,36 @@ pub struct VideoGeometry {
     display_width: Option<u64>,
     display_height: Option<u64>,
     display_unit: DisplayUnit,
+    display_width_explicit: Option<u64>,
+    display_height_explicit: Option<u64>,
 }
 
 impl VideoGeometry {
+    /// `DisplayWidth` as the file states it: `None` when the element is
+    /// absent (where [`display_width`](Self::display_width) derives the
+    /// value from `PixelWidth` and the crop).
+    pub fn display_width_explicit(&self) -> Option<u64> {
+        self.display_width_explicit
+    }
+
+    /// `DisplayHeight` as the file states it — see
+    /// [`display_width_explicit`](Self::display_width_explicit).
+    pub fn display_height_explicit(&self) -> Option<u64> {
+        self.display_height_explicit
+    }
+
+    /// `true` when the track states no crop, no display size and the
+    /// default unit: nothing a writer has to store.
+    pub fn is_default(&self) -> bool {
+        self.pixel_crop_top == 0
+            && self.pixel_crop_bottom == 0
+            && self.pixel_crop_left == 0
+            && self.pixel_crop_right == 0
+            && self.display_width_explicit.is_none()
+            && self.display_height_explicit.is_none()
+            && self.display_unit == DisplayUnit::Pixels
+    }
+
     /// `PixelCropTop` (RFC 9559 §5.1.4.1.28.9): number of pixel rows to hide
     /// at the top of the encoded image. Default `0`.
     pub fn pixel_crop_top(&self) -> u64 {
@@ -10551,6 +10849,7 @@ fn parse_projection(
 
 // --- Demuxer state machine ------------------------------------------------
 
+#[derive(Clone, Copy)]
 enum ClusterState {
     /// Not inside a cluster; the next read must start with a Cluster header.
     Idle,
@@ -10566,6 +10865,12 @@ enum ClusterState {
         body_start: u64,
         body_end: u64,
         cluster_timecode: i64,
+        /// The Cluster used the unknown-size VINT: it ends at the next
+        /// Top-Level (or Root-Level) element, and `body_end` is only the
+        /// input length measured so far — re-measured when the walk
+        /// reaches it, so a file that is still being written keeps
+        /// yielding Blocks.
+        unknown_size: bool,
     },
 }
 
@@ -10574,7 +10879,7 @@ enum ClusterState {
 /// reads anyway: packets leave the demuxer as their Blocks arrive instead
 /// of after the whole Cluster has been read for its checksum.
 struct ClusterReader {
-    inner: Box<dyn ReadSeek>,
+    inner: crate::bufio::BufInput,
     pos: u64,
     /// File-like virtual position after an HTTP source rejects a seek
     /// beyond its confirmed physical end. Reads return zero until a seek.
@@ -10600,13 +10905,50 @@ struct RunningCrc {
 }
 
 impl ClusterReader {
-    fn new(inner: Box<dyn ReadSeek>, pos: u64) -> Self {
+    fn new(inner: Box<dyn ReadSeek>) -> Self {
+        let mut buf = crate::bufio::BufInput::new(inner);
+        let pos = buf.stream_position().unwrap_or(0);
         Self {
-            inner,
+            inner: buf,
             pos,
             past_end: false,
             crc: None,
         }
+    }
+
+    fn has_bytes_to(&mut self, end: u64) -> std::io::Result<bool> {
+        if self.past_end {
+            return Ok(false);
+        }
+        self.inner.has_bytes_to(end).map_err(source_error)
+    }
+
+    fn read_vec(&mut self, n: u64) -> std::io::Result<Vec<u8>> {
+        if self.past_end {
+            if n == 0 {
+                return Ok(Vec::new());
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "EBML: element data runs past the end of the input",
+            ));
+        }
+        let data = match self.inner.read_vec(n) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(e),
+            Err(e) => return Err(source_error(e)),
+        };
+        if let Some(c) = &mut self.crc {
+            let stop = self.pos.saturating_add(data.len() as u64).min(c.end);
+            if self.pos <= c.next && c.next < stop {
+                let from = (c.next - self.pos) as usize;
+                let to = (stop - self.pos) as usize;
+                c.crc = crc32_ieee_update(c.crc, &data[from..to]);
+                c.next = stop;
+            }
+        }
+        self.pos = self.pos.saturating_add(data.len() as u64);
+        Ok(data)
     }
 }
 
@@ -10615,7 +10957,22 @@ impl Read for ClusterReader {
         if self.past_end {
             return Ok(0);
         }
-        let n = self.inner.read(buf).map_err(source_error)?;
+        let n = match self.inner.read(buf) {
+            Ok(n) => n,
+            Err(error) => {
+                if error.kind() == std::io::ErrorKind::InvalidInput
+                    && let Ok(end) = self.inner.seek(SeekFrom::End(0))
+                {
+                    if self.pos > end {
+                        self.past_end = true;
+                        let _ = self.inner.seek(SeekFrom::Start(self.pos));
+                        return Ok(0);
+                    }
+                    let _ = self.inner.seek(SeekFrom::Start(self.pos));
+                }
+                return Err(source_error(error));
+            }
+        };
         if let Some(c) = &mut self.crc {
             let stop = self.pos.saturating_add(n as u64).min(c.end);
             if self.pos <= c.next && c.next < stop {
@@ -10757,7 +11114,7 @@ struct QueuedPacket {
 /// A Block read when the queue had no room for its packets within
 /// [`MAX_PROBE_PACKETS`]; queued whole once the queue has been returned.
 struct DeferredBlock {
-    bytes: Vec<u8>,
+    block: BlockRead,
     cluster_timecode: i64,
     group_keyframe: Option<bool>,
     explicit_duration: Option<i64>,
@@ -10777,7 +11134,8 @@ struct DeferredBlock {
 /// like [`MkvDemuxer::tags`] that the trait does not expose).
 pub struct MkvDemuxer {
     /// Boxed so `&mut *self.input` stays a `&mut dyn ReadSeek` for the
-    /// element parsers.
+    /// element parsers; wraps [`crate::bufio::BufInput`] for windowed I/O
+    /// and streaming Cluster CRC-32.
     input: Box<ClusterReader>,
     /// The parsed EBML header (RFC 8794 §11.2) — `DocType`, the version trio,
     /// and any `DocTypeExtension` declarations. See [`MkvDemuxer::ebml_header`].
@@ -10791,6 +11149,7 @@ pub struct MkvDemuxer {
     /// to this position.
     segment_data_start: u64,
     segment_data_end: u64,
+    segment_unknown_size: bool,
     cluster_state: ClusterState,
     /// De-laced packets waiting to be returned by
     /// [`Demuxer::next_packet`], each carried as a [`QueuedPacket`]
@@ -11096,6 +11455,195 @@ pub struct MkvDemuxer {
     /// resolved. A mid-stream `Tags` may use the rest of
     /// [`MAX_TAGS_BYTES`], since both states are held until the swap.
     tags_charge: usize,
+    /// 0-based index of the Segment (EBML Document) the Cluster walk is
+    /// in — see [`MkvDemuxer::current_segment`].
+    segment_index: usize,
+    /// One record per EBML Document met so far — see
+    /// [`MkvDemuxer::segments`].
+    segments: Vec<SegmentRecord>,
+    /// Timestamp mapping of the Segment being read onto the first
+    /// Segment's timeline; `None` while reading the first Segment (its
+    /// ticks are the stream time base as they are).
+    chain: Option<ChainState>,
+    /// The first Segment's walk context, saved when the walk moves on to
+    /// a chained Segment so seeks and index audits (which address the
+    /// first Segment) can put it back.
+    first_segment: Option<Box<SegmentCtx>>,
+    /// A Root-Level position that was probed for a chained document and
+    /// held something else — not probed again.
+    chain_refused_at: Option<u64>,
+    /// Per-stream Matroska `CodecID` string and `TrackType` of the first
+    /// Segment, the identity a chained Segment's tracks are matched on.
+    stream_track_identity: Vec<(String, u64)>,
+    /// Per-stream `DefaultDuration` (RFC 9559 §5.1.4.1.13) in
+    /// nanoseconds for the Segment being read.
+    default_duration_ns: Vec<Option<u64>>,
+    /// Furthest packet end (`pts + duration`) handed out so far, in the
+    /// stream time base — where a chained Segment's timeline starts.
+    max_end_out: i64,
+    /// Bumped each time a chained Segment changed a stream's parameters —
+    /// see [`MkvDemuxer::stream_params_generation`].
+    stream_params_generation: u64,
+    /// Offset of the unfinished element the last `next_packet` stopped
+    /// in front of — see [`MkvDemuxer::incomplete_tail`].
+    incomplete_tail: Option<u64>,
+    /// Clusters of the first Segment met so far — by the Cues-less
+    /// seek's probes and by the packet walk — keyed by (Timestamp,
+    /// offset of the Element ID), each with the key of the Cluster that
+    /// follows it when that is known. A later Cues-less seek starts
+    /// from these instead of searching the file again. Bounded by
+    /// [`MAX_CLUSTER_MAP`].
+    cluster_map: std::collections::BTreeMap<(u64, u64), KnownCluster>,
+    /// The Cluster the packet walk is in (offset of its Element ID, end
+    /// of its body when sized), until its Timestamp is read.
+    walk_cluster: Option<(u64, Option<u64>)>,
+    /// Clusters the packet walk has passed since the last Cues-less
+    /// seek, in walk order; the flag says the entry follows the one
+    /// before it in the file (no seek in between). Appending here keeps
+    /// the walk cheap; a Cues-less seek folds the log into
+    /// `cluster_map`. Only kept for a file without Cues, and bounded by
+    /// [`MAX_CLUSTER_MAP`].
+    walk_log: Vec<(ClusterProbe, bool)>,
+    /// The next logged Cluster follows the previous log entry.
+    walk_contiguous: bool,
+    /// `true`: packets carry the Block timestamps as written — see
+    /// [`MkvDemuxer::set_timestamps_as_written`].
+    timestamps_as_written: bool,
+    /// Landing rule of `seek_to` — see [`MkvDemuxer::set_seek_precision`].
+    seek_precision: SeekPrecision,
+}
+
+/// One Segment (EBML Document) of the input — see
+/// [`MkvDemuxer::segments`].
+///
+/// A Matroska file is one EBML Document or an EBML Stream of several
+/// concatenated ones (RFC 9559 §4.5, RFC 8794 §9); RFC 9559 §23.2 names
+/// concatenated Segments as the livestreaming shape that allows a change
+/// of codec parameters or resolution mid-stream. The demuxer reads them
+/// as one continuous packet sequence: each later Segment's timestamps
+/// are converted from its own `TimestampScale` into the stream time base
+/// (the first Segment's scale) and shifted to start where the previous
+/// Segment ended.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct SegmentRecord {
+    document_offset: u64,
+    data_offset: u64,
+    unknown_size: bool,
+    timestamp_scale_ns: u64,
+    start_ns: u64,
+    duration_ns: Option<u64>,
+    track_map: Vec<(u64, Option<u32>)>,
+}
+
+impl SegmentRecord {
+    /// Absolute offset of the document's EBML Header.
+    pub fn document_offset(&self) -> u64 {
+        self.document_offset
+    }
+
+    /// Absolute offset of the first byte of the Segment's data (the
+    /// origin of its Segment Positions, RFC 9559 §16).
+    pub fn data_offset(&self) -> u64 {
+        self.data_offset
+    }
+
+    /// The Segment element used the unknown-size VINT (RFC 9559 §23.2).
+    pub fn unknown_size(&self) -> bool {
+        self.unknown_size
+    }
+
+    /// `Info\TimestampScale` of this Segment (RFC 9559 §5.1.2.9),
+    /// nanoseconds per Segment Tick; the spec default `1_000_000` when
+    /// the element is absent or not read yet.
+    pub fn timestamp_scale_ns(&self) -> u64 {
+        self.timestamp_scale_ns
+    }
+
+    /// Where this Segment's timestamp zero sits on the demuxer's
+    /// timeline, in nanoseconds. `0` for the first Segment; for a later
+    /// one, the end of everything read before it (the furthest packet
+    /// end, or the previous Segment's declared `Duration` when that is
+    /// later).
+    pub fn start_ns(&self) -> u64 {
+        self.start_ns
+    }
+
+    /// `Info\Duration` of this Segment in nanoseconds, when declared.
+    pub fn duration_ns(&self) -> Option<u64> {
+        self.duration_ns
+    }
+
+    /// `(TrackNumber, stream index)` for every `TrackEntry` of this
+    /// Segment, in document order. A track of a later Segment maps onto
+    /// the stream of the first Segment with the same `TrackType` and
+    /// `CodecID` — the same `TrackNumber` when there is one, else the
+    /// first such stream not yet taken; `None` when no stream fits (a
+    /// track the first Segment did not have, or one whose codec
+    /// changed), in which case its Blocks are not handed out.
+    pub fn track_map(&self) -> &[(u64, Option<u32>)] {
+        &self.track_map
+    }
+}
+
+/// Timestamp mapping of a chained Segment onto the first Segment's
+/// timeline (the stream time base).
+#[derive(Clone, Copy, Debug)]
+struct ChainState {
+    /// Start of the Segment on the demuxer's timeline, nanoseconds.
+    offset_ns: u64,
+    /// The Segment's own `TimestampScale`.
+    scale_ns: u64,
+    /// The first Segment's `TimestampScale` (the stream time base).
+    base_scale_ns: u64,
+}
+
+impl ChainState {
+    /// A timestamp in this Segment's ticks, as stream-time-base ticks
+    /// (nearest, RFC 9559 §11.3).
+    fn timestamp(&self, ticks: i64) -> i64 {
+        let ns = (self.offset_ns as i128)
+            .saturating_add((ticks as i128).saturating_mul(self.scale_ns as i128));
+        Self::to_base(ns, self.base_scale_ns)
+    }
+
+    /// A duration in this Segment's ticks, as stream-time-base ticks.
+    fn duration(&self, ticks: i64) -> i64 {
+        Self::to_base(
+            (ticks as i128).saturating_mul(self.scale_ns as i128),
+            self.base_scale_ns,
+        )
+    }
+
+    fn to_base(ns: i128, base: u64) -> i64 {
+        let base = base.max(1) as i128;
+        let q = (ns.saturating_add(base / 2)).div_euclid(base);
+        q.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+    }
+}
+
+/// The per-Segment part of the demuxer's walk state.
+#[derive(Clone, Debug)]
+struct SegmentCtx {
+    segment_index: usize,
+    segment_data_start: u64,
+    segment_data_end: u64,
+    segment_unknown_size: bool,
+    track_index_by_number: std::collections::HashMap<u64, u32>,
+    chain: Option<ChainState>,
+}
+
+/// A duration in nanoseconds as a whole number of samples at
+/// `sample_rate` (nearest).
+fn ns_to_samples(ns: u64, sample_rate: u32) -> u64 {
+    let n = (ns as u128 * sample_rate as u128 + 500_000_000) / 1_000_000_000;
+    n.min(u64::MAX as u128) as u64
+}
+
+/// `true` for the error a read past the end of the input produces — the
+/// bytes are not there (yet), as opposed to being there and malformed.
+fn is_short_read(e: &Error) -> bool {
+    matches!(e, Error::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof)
 }
 
 impl Demuxer for MkvDemuxer {
@@ -11107,6 +11655,9 @@ impl Demuxer for MkvDemuxer {
         &self.streams
     }
 
+    /// Blocks of streams outside `stream_indices` are stepped over in the
+    /// input — their payload is never read — instead of being handed out
+    /// for the caller to drop.
     fn set_active_streams(&mut self, stream_indices: &[u32]) {
         let mut mask = vec![false; self.streams.len()];
         for &idx in stream_indices {
@@ -11163,20 +11714,23 @@ impl Demuxer for MkvDemuxer {
                 self.last_metadata.audio_trim = q.audio_trim;
                 return Ok(q.packet);
             }
-            let (step, failed_at) = if let Some(block) = self.deferred_block.take() {
-                let at = block.offset;
+            let (step, failed_at) = if let Some(deferred) = self.deferred_block.take() {
+                let at = deferred.offset;
                 let step = self.queue_block_packets_with(
-                    block.bytes,
-                    block.cluster_timecode,
-                    block.group_keyframe,
-                    block.explicit_duration,
-                    block.additions,
-                    block.meta,
+                    deferred.block,
+                    deferred.cluster_timecode,
+                    deferred.group_keyframe,
+                    deferred.explicit_duration,
+                    deferred.additions,
+                    deferred.meta,
                     at,
                 );
                 (step, at)
             } else {
-                let before = self.input.stream_position()?;
+                let before = self
+                    .input
+                    .stream_position()
+                    .unwrap_or(self.segment_data_end);
                 // The first read since a seek: whether the walk starts at the
                 // first Cluster, before every track's first packet.
                 if self.walk_from_start.is_none() {
@@ -11190,8 +11744,20 @@ impl Demuxer for MkvDemuxer {
                 (self.advance(), before)
             };
             let step = match step {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    self.incomplete_tail = None;
+                    Ok(())
+                }
                 Err(Error::Eof) => Err(Error::Eof),
+                // A file that is still being written (unknown-size Segment
+                // or Cluster, RFC 9559 §23.2) stops partway through an
+                // element: park on that element and return a clean Eof so
+                // a later call resumes once the writer catches up.
+                Err(e) if !self.resilient && self.live_shape() && is_short_read(&e) => {
+                    self.input.seek(SeekFrom::Start(failed_at))?;
+                    self.incomplete_tail = Some(failed_at);
+                    Err(Error::Eof)
+                }
                 // Damaged Cluster stream — seek the next Top-Level element
                 // without discarding packets held for timestamp analysis.
                 // Transport failures are not damage; they reach the caller.
@@ -11229,6 +11795,24 @@ impl Demuxer for MkvDemuxer {
 
     fn seek_to(&mut self, stream_index: u32, pts: i64) -> Result<i64> {
         self.clear_packet_metadata();
+        // Targets and landings are packet timestamps: §11.2 puts them
+        // `CodecDelay` before the Block timestamps the index speaks in.
+        let delay = self.codec_delay_of(stream_index);
+        let pts = pts.saturating_add(delay);
+        let landed = self.seek_by_index(stream_index, pts)?;
+        let landed = match self.seek_precision {
+            SeekPrecision::Index => landed,
+            SeekPrecision::KeyFrame => self.refine_to_key_frame(stream_index, pts, landed),
+        };
+        Ok(landed.saturating_sub(delay))
+    }
+}
+
+impl MkvDemuxer {
+    /// The index-level seek: land where the `Cues` entry (or, without
+    /// usable `Cues`, the Cluster search) says. Returns the `CueTime` /
+    /// Cluster `Timestamp` landed on, in the stream time base.
+    fn seek_by_index(&mut self, stream_index: u32, pts: i64) -> Result<i64> {
         if stream_index as usize >= self.streams.len() {
             return Err(Error::invalid(format!(
                 "MKV: stream index {stream_index} out of range"
@@ -11236,6 +11820,9 @@ impl Demuxer for MkvDemuxer {
         }
         // A seek leaves the Cluster being walked: its CRC stays unchecked.
         self.input.crc = None;
+        // Seek targets address the first Segment (chained Segments carry
+        // no index, RFC 9559 §23.2).
+        self.return_to_first_segment();
         if self.cues.is_empty() {
             // Cues-less file (RFC 9559 §22.1 only RECOMMENDS a Cues
             // element — live recordings and files written to a pipe have
@@ -11272,19 +11859,17 @@ impl Demuxer for MkvDemuxer {
         // Find last cue entry for this track with time <= target_ticks.
         // Cues are sorted by (track, time); use a manual scan of the
         // contiguous track block to keep the code obvious and panic-free.
-        let mut best: Option<&CueEntry> = None;
-        for c in self.cues.iter().filter(|c| c.track == track_number) {
-            if c.time <= target_ticks {
-                best = Some(c);
-            } else {
-                break;
-            }
-        }
-        // If target is before the first cue, fall back to the first cue
-        // for this track (seek returns the actual landed pts).
-        if best.is_none() {
-            best = self.cues.iter().find(|c| c.track == track_number);
-        }
+        // The entries are sorted by (track, time): two binary searches
+        // bound the track's rows, a third finds the last one at or
+        // before the target — the first row for a target before it
+        // (seek returns the actual landed pts).
+        let rows = {
+            let start = self.cues.partition_point(|c| c.track < track_number);
+            let end = self.cues.partition_point(|c| c.track <= track_number);
+            &self.cues[start..end]
+        };
+        let at = rows.partition_point(|c| c.time <= target_ticks);
+        let best: Option<&CueEntry> = rows.get(at.saturating_sub(1));
         // Copy the fields out so the immutable borrow of `self.cues` can
         // be released before we re-borrow `self` mutably to drive the
         // input reader.
@@ -11302,13 +11887,51 @@ impl Demuxer for MkvDemuxer {
             // real tracks, so when application is enabled and the target
             // stream is a virtual track with no Cues rows of its own,
             // seek through its source tracks' Cues instead.
-            None => self
-                .virtual_seek_cue(stream_index, target_ticks)
-                .ok_or_else(|| {
-                    Error::unsupported(format!(
-                        "MKV: no Cues entries for track {track_number} (stream {stream_index})"
-                    ))
-                })?,
+            None => match self.virtual_seek_cue(stream_index, target_ticks) {
+                Some(cue) => cue,
+                // The index has no row for this track at all — the usual
+                // shape of a file that indexes its video track only
+                // (§22.1 leaves the choice of indexed tracks to the
+                // writer). Any track's CuePoint still names the Cluster
+                // the target lies in: land on that Cluster's start (the
+                // CueRelativePosition / CueBlockNumber belong to the
+                // other track's Block) and let the key-frame pass find
+                // this track's frame from there.
+                None => {
+                    // A virtual track (§18.8) whose TrackOperation is
+                    // not being applied has no Blocks to land on.
+                    if self
+                        .track_operations
+                        .get(stream_index as usize)
+                        .is_some_and(Option::is_some)
+                    {
+                        return Err(Error::unsupported(format!(
+                            "MKV: no Cues entries for track {track_number} (stream {stream_index})"
+                        )));
+                    }
+                    // Per indexed track (the rows are sorted by track,
+                    // then time), its last row at or before the target;
+                    // the latest of those.
+                    let mut near: Option<&CueEntry> = None;
+                    let mut start = 0;
+                    while let Some(first) = self.cues.get(start) {
+                        let track = first.track;
+                        let len = self.cues[start..].partition_point(|c| c.track <= track);
+                        let rows = &self.cues[start..start + len];
+                        let at = rows.partition_point(|c| c.time <= target_ticks);
+                        if let Some(c) = at.checked_sub(1).and_then(|i| rows.get(i))
+                            && near.is_none_or(|n| c.time >= n.time)
+                        {
+                            near = Some(c);
+                        }
+                        start += len.max(1);
+                    }
+                    match near.or_else(|| self.cues.iter().min_by_key(|c| c.time)) {
+                        Some(c) => (c.time, c.cluster_offset, None, None),
+                        None => return self.seek_cueless(stream_index, pts),
+                    }
+                }
+            },
         };
 
         // Trust-but-verify (resilient only): RFC 9559 §26 leaves error
@@ -11336,7 +11959,7 @@ impl Demuxer for MkvDemuxer {
                     Ok(_) => Some(self.input.stream_position()?),
                     Err(_) => None,
                 };
-                self.damage_events.push(DamageEvent {
+                self.record_damage(DamageEvent {
                     kind: DamageKind::CueLie,
                     offset: abs,
                     resumed_at,
@@ -11387,6 +12010,470 @@ impl Demuxer for MkvDemuxer {
         // Convert the landed ticks back into the stream's time base.
         Ok(self.ticks_to_stream_pts(stream_index, cue_time))
     }
+
+    /// Second half of a [`SeekPrecision::KeyFrame`] seek. The index has
+    /// put the reader on a `CuePoint`'s Block or at the start of a
+    /// Cluster; neither is promised to be the answer `seek_to` owes its
+    /// caller — the last key frame of the track at or before the target
+    /// (RFC 9559 §10.4: a seek goes to the Cluster, reads its Timestamp
+    /// and starts from the BlockGroup or SimpleBlock that is a RAP). An
+    /// index usually lists one key frame per Cluster and track, a
+    /// Cluster search none at all, and a Cluster need not begin on a key
+    /// frame of every track.
+    ///
+    /// So: read Block headers forward from the landing (payloads are
+    /// stepped over, nothing is queued) up to the target, remembering the
+    /// last key frame of the track; if there is none, repeat from an
+    /// earlier index landing — 1, 2, 4, ... ticks before the first one,
+    /// and finally from the first Cluster. The reader is left on the
+    /// Block found and its timestamp is returned. When the whole stretch
+    /// from the first Cluster to the target holds no key frame of the
+    /// track — the target lies before its first one — the track's first
+    /// key frame is used; and when the search ends without an answer (a
+    /// track without key frames, an unreadable stretch, the work budget
+    /// spent), the index landing stands exactly as
+    /// [`SeekPrecision::Index`] would have left it.
+    fn refine_to_key_frame(&mut self, stream_index: u32, pts: i64, landed: i64) -> i64 {
+        // A virtual track (TrackOperation) has no Blocks of its own.
+        if self
+            .track_operations
+            .get(stream_index as usize)
+            .is_some_and(|op| op.is_some())
+        {
+            return landed;
+        }
+        let track = self.track_number_by_index[stream_index as usize];
+        let target = self.stream_pts_to_ticks(stream_index, pts);
+        let index_landing = (self.input.stream_position().ok(), self.cluster_state);
+        let index_strategy = self.last_seek_strategy;
+        let mut budget = KEY_FRAME_SEARCH_ELEMENTS;
+        let mut found: Option<KeyFrameHit> = None;
+        let first_cluster = self.first_cluster_offset;
+        // Where the pass about to run starts. Progress is judged on this
+        // byte offset, never on timestamps: Clusters may share a
+        // Timestamp, and a target before the first index entry is
+        // answered with that first entry.
+        let mut start = index_landing.0;
+        let landed_ticks = self.stream_pts_to_ticks(stream_index, landed);
+        // Ticks to step back from the index landing; doubled after every
+        // pass that finds nothing, so a sparse track is reached in a few
+        // passes whose total work is about twice the last one's.
+        let mut back: u64 = 1;
+        // The search has covered everything from the first Cluster to
+        // the target.
+        let mut exhaustive = false;
+        for _ in 0..KEY_FRAME_SEARCH_PASSES {
+            // Every pass runs up to the target itself.
+            found = self.scan_for_key_frame(track, target, false, &mut budget);
+            if found.is_some() || budget == 0 {
+                break;
+            }
+            if start.is_some() && start == first_cluster {
+                exhaustive = true;
+                break;
+            }
+            // Find an earlier place to start from.
+            let mut next: Option<u64> = None;
+            while next.is_none() && back != 0 && landed_ticks.checked_sub(back).is_some() {
+                let earlier = self.ticks_to_stream_pts(stream_index, landed_ticks - back);
+                back = back.saturating_mul(2);
+                if self.seek_by_index(stream_index, earlier).is_ok()
+                    && let Ok(pos) = self.input.stream_position()
+                    && start.is_none_or(|s| pos < s)
+                {
+                    next = Some(pos);
+                }
+                if back > landed_ticks {
+                    back = 0;
+                }
+            }
+            match next.or(first_cluster.filter(|&f| start.is_none_or(|s| f < s))) {
+                Some(pos) if next.is_some() => start = Some(pos),
+                // The index has nothing earlier: start at the first
+                // Cluster.
+                Some(first) => {
+                    if self.input.seek(SeekFrom::Start(first)).is_err() {
+                        break;
+                    }
+                    self.reset_after_seek();
+                    start = Some(first);
+                }
+                None => {
+                    // The last pass already began at or before the first
+                    // Cluster.
+                    exhaustive = true;
+                    break;
+                }
+            }
+        }
+        if found.is_none() && exhaustive && budget > 0 {
+            // No key frame of the track at or before the target: the
+            // target is before its first one. Land on that.
+            if let Some(first) = first_cluster
+                && self.input.seek(SeekFrom::Start(first)).is_ok()
+            {
+                self.reset_after_seek();
+                found = self.scan_for_key_frame(track, u64::MAX, true, &mut budget);
+            }
+        }
+        self.last_seek_strategy = index_strategy;
+        match found {
+            Some(hit) if self.input.seek(SeekFrom::Start(hit.offset)).is_ok() => {
+                self.reset_after_seek();
+                self.register_cluster_record(hit.body_start);
+                self.cluster_state = ClusterState::InCluster {
+                    body_start: hit.body_start,
+                    body_end: hit.body_end,
+                    cluster_timecode: hit.cluster_timecode,
+                    unknown_size: hit.unknown_size,
+                };
+                self.ticks_to_stream_pts(stream_index, hit.timestamp)
+            }
+            _ => {
+                // Put the index landing back.
+                if let (Some(pos), state) = index_landing
+                    && self.input.seek(SeekFrom::Start(pos)).is_ok()
+                {
+                    self.reset_after_seek();
+                    self.cluster_state = state;
+                } else {
+                    let _ = self.seek_by_index(stream_index, pts);
+                }
+                landed
+            }
+        }
+    }
+
+    /// Walk Block headers forward from the reader's position and Cluster
+    /// state, without queuing anything, and report the last key frame of
+    /// `track` whose timestamp is at or before `limit` (or, with
+    /// `first`, the first key frame met). The walk ends at the first
+    /// Block of the track past `limit`; at a Block of any track, or a
+    /// Cluster Timestamp, more than one second past it (Blocks carry
+    /// signed offsets, so a Cluster whose Timestamp is past the limit
+    /// may still hold Blocks before it, and tracks interleave with some
+    /// skew — but not without bound, which is what lets a sparse track
+    /// stop); at the end of the Segment; on anything unreadable; or when
+    /// `budget` (elements examined) runs out.
+    fn scan_for_key_frame(
+        &mut self,
+        track: u64,
+        limit: u64,
+        first: bool,
+        budget: &mut u32,
+    ) -> Option<KeyFrameHit> {
+        let mut best: Option<KeyFrameHit> = None;
+        // A track whose every frame is a RAP (§10): each of its Blocks
+        // is a key frame whatever its flags say.
+        let every_frame_rap = self
+            .track_index_by_number
+            .get(&track)
+            .is_some_and(|&i| self.every_frame_is_rap(i));
+        // (body_start, body_end, timecode, unknown_size) of the Cluster
+        // the walk is in.
+        let mut cluster: Option<(u64, u64, i64, bool)> = match self.cluster_state {
+            ClusterState::InCluster {
+                body_start,
+                body_end,
+                cluster_timecode,
+                unknown_size,
+            } => Some((body_start, body_end, cluster_timecode, unknown_size)),
+            ClusterState::Idle | ClusterState::Ended => None,
+        };
+        let seg_end = self.segment_data_end;
+        // One second in Segment Ticks.
+        let slack = (1_000_000_000 / self.timecode_scale_ns.max(1)).max(1);
+        let far = limit.saturating_add(slack);
+        // `None`: stop the walk. `Some(())`: go on.
+        let step = |d: &mut Self,
+                    cluster: &mut Option<(u64, u64, i64, bool)>,
+                    best: &mut Option<KeyFrameHit>|
+         -> Option<()> {
+            let pos = d.input.stream_position().ok()?;
+            let Some((body_start, body_end, timecode, unknown_size)) = *cluster else {
+                if pos >= seg_end {
+                    return None;
+                }
+                let e = read_element_header(&mut *d.input).ok()?;
+                let body = d.input.stream_position().ok()?;
+                if e.id == ids::CLUSTER {
+                    let unknown = e.size == VINT_UNKNOWN_SIZE;
+                    let end = if unknown {
+                        seg_end
+                    } else {
+                        body.saturating_add(e.size).min(seg_end)
+                    };
+                    *cluster = Some((body, end, 0, unknown));
+                    return Some(());
+                }
+                if e.size == VINT_UNKNOWN_SIZE || e.id == ids::EBML_HEADER {
+                    return None;
+                }
+                d.input
+                    .seek(SeekFrom::Start(body.saturating_add(e.size)))
+                    .ok()?;
+                return Some(());
+            };
+            if pos >= body_end {
+                *cluster = None;
+                return Some(());
+            }
+            let e = read_element_header(&mut *d.input).ok()?;
+            let body = d.input.stream_position().ok()?;
+            if e.size == VINT_UNKNOWN_SIZE {
+                // Only a Cluster may leave its size open: a sibling
+                // Cluster ends this one, anything else ends the walk.
+                if e.id != ids::CLUSTER {
+                    return None;
+                }
+            }
+            let next = body.saturating_add(e.size);
+            // (track, timestamp offset, key frame) of the Block met.
+            let mut block: Option<(u64, i64, bool)> = None;
+            match e.id {
+                ids::TIMECODE => {
+                    let ts = read_uint(&mut *d.input, e.size as usize).ok()?;
+                    if ts > far && !first {
+                        return None;
+                    }
+                    *cluster = Some((
+                        body_start,
+                        body_end,
+                        ts.min(i64::MAX as u64) as i64,
+                        unknown_size,
+                    ));
+                }
+                ids::SIMPLE_BLOCK => {
+                    let (t, rel, flags) = read_block_head(&mut *d.input, e.size)?;
+                    block = Some((t, rel, flags & 0x80 != 0));
+                }
+                ids::BLOCK_GROUP => {
+                    let mut head: Option<(u64, i64)> = None;
+                    let mut referenced = false;
+                    let mut at = body;
+                    while at < next {
+                        d.input.seek(SeekFrom::Start(at)).ok()?;
+                        let c = read_element_header(&mut *d.input).ok()?;
+                        let c_body = d.input.stream_position().ok()?;
+                        if c.size == VINT_UNKNOWN_SIZE {
+                            return None;
+                        }
+                        match c.id {
+                            ids::BLOCK => {
+                                let (t, rel, _) = read_block_head(&mut *d.input, c.size)?;
+                                head = Some((t, rel));
+                            }
+                            ids::REFERENCE_BLOCK => referenced = true,
+                            _ => {}
+                        }
+                        let c_next = c_body.saturating_add(c.size);
+                        if c_next <= at {
+                            return None;
+                        }
+                        at = c_next;
+                    }
+                    block = head.map(|(t, rel)| (t, rel, !referenced));
+                }
+                ids::CLUSTER
+                | ids::CUES
+                | ids::TAGS
+                | ids::ATTACHMENTS
+                | ids::CHAPTERS
+                | ids::SEEK_HEAD
+                | ids::INFO
+                | ids::TRACKS
+                | ids::SEGMENT => {
+                    // A Top-Level element ends an unknown-size Cluster.
+                    d.input.seek(SeekFrom::Start(pos)).ok()?;
+                    *cluster = None;
+                    return Some(());
+                }
+                ids::EBML_HEADER => return None,
+                _ => {}
+            }
+            if let Some((_, rel, _)) = block
+                && timecode.saturating_add(rel).max(0) as u64 > far
+                && !first
+            {
+                return None;
+            }
+            if let Some((t, rel, key)) = block
+                && t == track
+            {
+                let ts = timecode.saturating_add(rel).max(0) as u64;
+                if ts > limit && !first {
+                    return None;
+                }
+                if key || every_frame_rap {
+                    *best = Some(KeyFrameHit {
+                        offset: pos,
+                        body_start,
+                        body_end,
+                        cluster_timecode: timecode,
+                        unknown_size,
+                        timestamp: ts,
+                    });
+                    if first {
+                        return None;
+                    }
+                }
+            }
+            if next <= pos {
+                return None;
+            }
+            d.input.seek(SeekFrom::Start(next)).ok()?;
+            Some(())
+        };
+        while *budget > 0 {
+            *budget -= 1;
+            if step(self, &mut cluster, &mut best).is_none() {
+                break;
+            }
+        }
+        best
+    }
+
+    /// What RFC 9559 §11.2 subtracts from the Block timestamps of
+    /// `stream_index`, in stream time base ticks; 0 while
+    /// [`set_timestamps_as_written`](Self::set_timestamps_as_written)
+    /// is on.
+    fn codec_delay_of(&self, stream_index: u32) -> i64 {
+        if self.timestamps_as_written {
+            return 0;
+        }
+        self.codec_delay_ticks
+            .get(stream_index as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Choose between the two readings of a packet timestamp on a track
+    /// with a `CodecDelay` (RFC 9559 §5.1.4.1.25).
+    ///
+    /// `false` (the default): `pts` / `dts` are the Block timestamp
+    /// minus the track's `CodecDelay`, as §11.2 requires ("its value
+    /// MUST be subtracted from each Block timestamp of that track") —
+    /// the time the frame is played at. The first packets of such a
+    /// track may come out with a negative timestamp: content that is
+    /// decoded but not played. `seek_to` targets and landings are in
+    /// the same terms.
+    ///
+    /// `true`: the Block timestamps exactly as stored, for a consumer
+    /// that applies `CodecDelay` itself (`track:<n>:codec_delay_ns` in
+    /// `metadata()`, [`TrackCodecTiming::codec_delay`]).
+    ///
+    /// Tracks without `CodecDelay` are not affected. The delay is
+    /// rounded to the nearest tick of the stream time base.
+    pub fn set_timestamps_as_written(&mut self, as_written: bool) {
+        self.timestamps_as_written = as_written;
+    }
+
+    /// The reading in effect — see
+    /// [`MkvDemuxer::set_timestamps_as_written`].
+    pub fn timestamps_as_written(&self) -> bool {
+        self.timestamps_as_written
+    }
+
+    /// Remember a Cluster of the first Segment, and — when `previous`
+    /// names the Cluster found immediately before it — that the two are
+    /// neighbours.
+    fn learn_cluster(&mut self, at: ClusterProbe, previous: Option<(u64, u64)>) {
+        let key = (at.timestamp, at.offset);
+        if self.cluster_map.len() < MAX_CLUSTER_MAP || self.cluster_map.contains_key(&key) {
+            self.cluster_map.entry(key).or_insert(KnownCluster {
+                at,
+                successor: None,
+            });
+        }
+        if let Some(previous) = previous {
+            self.link_clusters(previous, key);
+        }
+    }
+
+    /// Record that the Cluster `next` directly follows `previous` (both
+    /// must already be known).
+    fn link_clusters(&mut self, previous: (u64, u64), next: (u64, u64)) {
+        if previous.1 < next.1
+            && self.cluster_map.contains_key(&next)
+            && let Some(k) = self.cluster_map.get_mut(&previous)
+        {
+            k.successor = Some(next);
+        }
+    }
+
+    /// How [`Demuxer::seek_to`] lands — see [`SeekPrecision`]. The
+    /// default is [`SeekPrecision::KeyFrame`].
+    pub fn set_seek_precision(&mut self, precision: SeekPrecision) {
+        self.seek_precision = precision;
+    }
+
+    /// The landing rule in effect — see
+    /// [`MkvDemuxer::set_seek_precision`].
+    pub fn seek_precision(&self) -> SeekPrecision {
+        self.seek_precision
+    }
+}
+
+/// Elements one [`SeekPrecision::KeyFrame`] seek may examine while
+/// looking for the key frame (Block headers, Cluster headers and
+/// children alike), over all its passes.
+const KEY_FRAME_SEARCH_ELEMENTS: u32 = 1 << 16;
+
+/// Passes one [`SeekPrecision::KeyFrame`] seek may make, each from an
+/// earlier starting point (the distance back doubles), before giving
+/// the search up.
+const KEY_FRAME_SEARCH_PASSES: u32 = 72;
+
+/// A key frame Block found by [`MkvDemuxer::scan_for_key_frame`].
+#[derive(Clone, Copy)]
+struct KeyFrameHit {
+    /// Offset of the `SimpleBlock` / `BlockGroup` element.
+    offset: u64,
+    body_start: u64,
+    body_end: u64,
+    cluster_timecode: i64,
+    unknown_size: bool,
+    /// Absolute timestamp in Segment Ticks.
+    timestamp: u64,
+}
+
+/// The fixed part of a Block / SimpleBlock body (RFC 9559 §10.1 /
+/// §10.2): track number, timestamp relative to the Cluster, flags.
+fn read_block_head(r: &mut dyn ReadSeek, size: u64) -> Option<(u64, i64, u8)> {
+    let (track, width) = read_vint(r, false).ok()?;
+    if size < width as u64 + 3 {
+        return None;
+    }
+    let mut rest = [0u8; 3];
+    r.read_exact(&mut rest).ok()?;
+    Some((
+        track,
+        i16::from_be_bytes([rest[0], rest[1]]) as i64,
+        rest[2],
+    ))
+}
+
+/// Where [`Demuxer::seek_to`] leaves the reader — see
+/// [`MkvDemuxer::set_seek_precision`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SeekPrecision {
+    /// On the last key frame of the requested track at or before the
+    /// target (the track's first key frame for an earlier target), and
+    /// that key frame's timestamp is what `seek_to` returns. After the
+    /// index (or the Cluster search) has landed, Block headers are read
+    /// forward up to the target — a few positioned reads per Block that
+    /// lies between the landing and the target.
+    #[default]
+    KeyFrame,
+    /// Where the index says and no further: on the Block the `CuePoint`
+    /// names (the start of its Cluster when it names none), or — without
+    /// usable `Cues` — at the start of the last Cluster whose Timestamp
+    /// is at or before the target. Costs the fewest reads, which is what
+    /// an expensive transport (one request per positioned read) wants;
+    /// the first packet of the track may then be earlier than its last
+    /// key frame before the target, or not a key frame at all.
+    Index,
 }
 
 impl MkvDemuxer {
@@ -11562,6 +12649,13 @@ impl MkvDemuxer {
         self.damage_events.dropped
     }
 
+    /// How many recoveries were performed in all. [`Self::damage_events`]
+    /// keeps the first 4096 of them; an input that is damage from end to
+    /// end keeps being counted here without the list growing with it.
+    pub fn damage_events_total(&self) -> u64 {
+        self.damage_events.events.len() as u64 + self.damage_events.dropped
+    }
+
     /// Audit every claim the `Cues` element makes about this Segment and
     /// report the lies (RFC 9559 §5.1.5.1) — the whole-index counterpart
     /// of the per-seek trust-but-verify check the resilient `seek_to`
@@ -11604,6 +12698,10 @@ impl MkvDemuxer {
     /// index or Segment content — hostile content becomes findings, not
     /// errors.
     pub fn audit_cues(&mut self) -> Result<CueAuditReport> {
+        self.with_first_segment(Self::audit_cues_first_segment)
+    }
+
+    fn audit_cues_first_segment(&mut self) -> Result<CueAuditReport> {
         let pos0 = self.input.stream_position()?;
         let mut report = CueAuditReport::default();
         let entries: Vec<CueEntry> = self.cues.clone();
@@ -11732,6 +12830,10 @@ impl MkvDemuxer {
     /// [`TargetOutOfSegment`]: SeekLieKind::TargetOutOfSegment
     /// [`TargetMismatch`]: SeekLieKind::TargetMismatch
     pub fn audit_seek_head(&mut self) -> Result<SeekHeadAuditReport> {
+        self.with_first_segment(Self::audit_seek_head_first_segment)
+    }
+
+    fn audit_seek_head_first_segment(&mut self) -> Result<SeekHeadAuditReport> {
         let pos0 = self.input.stream_position()?;
         let mut report = SeekHeadAuditReport::default();
         let claims: Vec<(Option<u32>, u64, bool)> = self
@@ -13062,7 +14164,7 @@ impl MkvDemuxer {
             // Compute the position right after the child (id+size+body).
             let child_body_start = self.input.stream_position()?;
             if child.id == ids::TIMECODE {
-                cluster_timecode = read_uint(&mut *self.input, child.size as usize)? as i64;
+                cluster_timecode = cluster_ticks(read_uint(&mut *self.input, child.size as usize)?);
             }
             let next = child_body_start.saturating_add(child.size);
             if next > body_end || next <= pos {
@@ -13087,6 +14189,7 @@ impl MkvDemuxer {
             body_start,
             body_end,
             cluster_timecode,
+            unknown_size: is_unknown_size,
         };
         Ok(())
     }
@@ -13141,7 +14244,7 @@ impl MkvDemuxer {
             };
             let child_body_start = self.input.stream_position()?;
             if child.id == ids::TIMECODE {
-                cluster_timecode = read_uint(&mut *self.input, child.size as usize)? as i64;
+                cluster_timecode = cluster_ticks(read_uint(&mut *self.input, child.size as usize)?);
             }
             if child.id == ids::SIMPLE_BLOCK || child.id == ids::BLOCK_GROUP {
                 block_count += 1;
@@ -13174,6 +14277,7 @@ impl MkvDemuxer {
             body_start,
             body_end,
             cluster_timecode,
+            unknown_size: is_unknown_size,
         };
         Ok(())
     }
@@ -13220,6 +14324,11 @@ impl MkvDemuxer {
             return Ok(());
         }
         if self.crc_log.has(body_start) {
+            return Ok(());
+        }
+        // A Cluster that says it runs past the Segment is not all there:
+        // nothing to check it against.
+        if body_end > self.segment_data_end {
             return Ok(());
         }
         // A CRC-32 element is fixed at 4 bytes; any other size is
@@ -13289,7 +14398,7 @@ impl MkvDemuxer {
         match found {
             Some(off) => {
                 self.resync_floor = off.saturating_add(1);
-                self.damage_events.push(DamageEvent {
+                self.record_damage(DamageEvent {
                     kind: DamageKind::ClusterStream,
                     offset: failed_at,
                     resumed_at: Some(off),
@@ -13299,7 +14408,7 @@ impl MkvDemuxer {
                 Ok(())
             }
             None => {
-                self.damage_events.push(DamageEvent {
+                self.record_damage(DamageEvent {
                     kind: DamageKind::UnrecoverableTail,
                     offset: failed_at,
                     resumed_at: None,
@@ -13641,6 +14750,14 @@ impl MkvDemuxer {
             // linear walk (which also tolerates garbage) give its verdict.
             return Ok(None);
         };
+        self.learn_cluster(first, None);
+        // What the packet walk passed since the last search.
+        let log = std::mem::take(&mut self.walk_log);
+        let mut previous: Option<(u64, u64)> = None;
+        for (at, follows) in log {
+            self.learn_cluster(at, previous.filter(|_| follows));
+            previous = Some((at.timestamp, at.offset));
+        }
         // Best landing so far: the last confirmed Cluster at or before
         // the target. The first Cluster seeds it so a target before the
         // run lands there (parity with the Cues path's first-cue
@@ -13650,6 +14767,29 @@ impl MkvDemuxer {
         // Timestamp after the target (or `hi_off` is the Segment end).
         let mut hi_off = end;
         let mut hi_ts: Option<u64> = None;
+        // Clusters met before — by earlier seeks or by the packet walk —
+        // tighten both brackets without a read. (They are trusted the
+        // way a probe's findings are: only while they agree with the
+        // storage order the search assumes.)
+        if let Some(known) = self
+            .cluster_map
+            .range(..=(target, u64::MAX))
+            .next_back()
+            .map(|(_, k)| k.at)
+            .filter(|k| k.offset >= lo.offset && k.timestamp >= lo.timestamp)
+        {
+            lo = known;
+        }
+        if let Some(known) = self
+            .cluster_map
+            .range((target.saturating_add(1), 0)..)
+            .next()
+            .map(|(_, k)| k.at)
+            .filter(|k| k.offset > lo.offset)
+        {
+            hi_off = known.offset;
+            hi_ts = Some(known.timestamp);
+        }
         let mut probes: u32 = 0;
         // Interpolation guard: an interpolated probe that fails to at
         // least halve the unexplored range hands the next step to plain
@@ -13657,30 +14797,84 @@ impl MkvDemuxer {
         // bound however uneven the bitrate (or however wrong a declared
         // Duration) is.
         let mut interpolate = true;
-        while target >= lo.timestamp {
-            // `lo` starts at the target itself: nothing is left to
-            // bisect, only its end to find — the next Cluster after it,
-            // which bounds the caller's keyframe search.
-            let closing = lo.timestamp == target;
+        // The nearest Cluster known above the target (`hi_off` itself
+        // moves below it as probes find stretches without a Cluster).
+        let mut hi_cluster: Option<(u64, u64)> = hi_ts.map(|t| (t, hi_off));
+        // A probe above `lo` found no Cluster: what is left to search
+        // is `lo`'s own body.
+        let mut empty_above_lo = false;
+        while target > lo.timestamp {
             // Unexplored byte range: after `lo` (its body end when the
             // size is known, else the byte after its ID — the probe then
             // walks through lo's own body) and before `hi_off`.
             let lo_next = lo.next.unwrap_or_else(|| lo.offset.saturating_add(1));
             if lo_next >= hi_off {
+                // Everything between `lo` and the Cluster above it has
+                // been looked at: they are neighbours.
+                if let Some(h) = hi_cluster {
+                    self.link_clusters((lo.timestamp, lo.offset), h);
+                }
                 break;
             }
             if probes >= BISECT_MAX_PROBES {
-                // Clusters may remain unexplored between `lo` and `hi`.
-                return Ok(None);
+                break;
+            }
+            // The Cluster after `lo` is already known: no read.
+            if let Some(next) = self
+                .cluster_map
+                .get(&(lo.timestamp, lo.offset))
+                .and_then(|k| k.successor)
+                .and_then(|key| self.cluster_map.get(&key))
+                .map(|k| k.at)
+                .filter(|n| n.offset > lo.offset && n.timestamp >= lo.timestamp)
+            {
+                if next.offset >= hi_off || next.timestamp > target {
+                    // `lo` is the last Cluster at or before the target.
+                    break;
+                }
+                lo = next;
+                empty_above_lo = false;
+                continue;
             }
             probes += 1;
+            // An unknown-size `lo` with nothing found above it: step
+            // through its children to the Cluster that follows instead
+            // of reading its body for a Cluster ID — far fewer bytes,
+            // but one small read per Block, the same kind of reading
+            // the key-frame pass does next. `SeekPrecision::Index`, the
+            // mode for transports that bill each positioned read, keeps
+            // the few large reads.
+            if lo.next.is_none() && empty_above_lo && self.seek_precision == SeekPrecision::KeyFrame
+            {
+                match walk_to_successor(&mut *self.input, lo, hi_off, end, tolerate_overrun)? {
+                    Successor::Cluster(c)
+                        if c.offset > lo.offset && c.timestamp >= lo.timestamp =>
+                    {
+                        self.learn_cluster(c, Some((lo.timestamp, lo.offset)));
+                        if c.timestamp > target {
+                            break;
+                        }
+                        lo = c;
+                        empty_above_lo = false;
+                        continue;
+                    }
+                    Successor::Nothing => {
+                        if let Some(h) = hi_cluster {
+                            self.link_clusters((lo.timestamp, lo.offset), h);
+                        }
+                        break;
+                    }
+                    // Not walkable (or out of order): search as before.
+                    _ => {}
+                }
+            }
             let gap = hi_off - lo_next;
             // Narrow gaps: step forward from `lo`, so the last Cluster(s)
             // between `lo` and `hi` are read in order (the element at a
             // known-size lo's end is trusted — no boundary read). Wide
             // gaps: interpolate on Timestamp when the upper bracket has
             // one (guarded, see `interpolate`), else halve.
-            let interpolated = if closing || gap <= 2 * PROBE_CHUNK as u64 || !interpolate {
+            let interpolated = if gap <= 2 * PROBE_CHUNK as u64 || !interpolate {
                 None
             } else {
                 // Timestamp at `hi_off`: the bracketing Cluster's when one
@@ -13696,7 +14890,7 @@ impl MkvDemuxer {
                     interpolation_offset(lo_next, hi_off, lo.timestamp, h, target, lo_len)
                 })
             };
-            let (from, trusted) = if closing || gap <= 2 * PROBE_CHUNK as u64 {
+            let (from, trusted) = if gap <= 2 * PROBE_CHUNK as u64 {
                 (lo_next, lo.next)
             } else if let Some(at) = interpolated {
                 (at, if at == lo_next { lo.next } else { None })
@@ -13713,9 +14907,15 @@ impl MkvDemuxer {
             )? {
                 None => {
                     if from == lo_next {
-                        // Nothing after `lo` before `hi`: `lo` is the landing.
+                        // Nothing after `lo` before `hi`: `lo` is the
+                        // landing, and `hi` (when it is a Cluster) the
+                        // one that follows it.
+                        if let Some(h) = hi_cluster {
+                            self.link_clusters((lo.timestamp, lo.offset), h);
+                        }
                         break;
                     }
+                    empty_above_lo = true;
                     // `[from, hi_off)` holds no Cluster — the answer, if
                     // any, is in `[lo_next, from)`.
                     hi_off = from;
@@ -13729,11 +14929,16 @@ impl MkvDemuxer {
                         // walk it.
                         return Ok(None);
                     }
+                    // A scan that started right behind `lo` found the
+                    // Cluster that follows it.
+                    self.learn_cluster(c, (from == lo_next).then_some((lo.timestamp, lo.offset)));
                     if c.timestamp <= target {
                         lo = c;
+                        empty_above_lo = false;
                     } else {
                         hi_off = c.offset;
                         hi_ts = Some(c.timestamp);
+                        hi_cluster = Some((c.timestamp, c.offset));
                     }
                 }
             }
@@ -13752,6 +14957,10 @@ impl MkvDemuxer {
     /// seek.
     fn reset_after_seek(&mut self) {
         self.cluster_state = ClusterState::Idle;
+        // The walk resumes somewhere else: its next Cluster does not
+        // follow the last one it read.
+        self.walk_cluster = None;
+        self.walk_contiguous = false;
         self.reset_packet_queue();
     }
 
@@ -13764,6 +14973,46 @@ impl MkvDemuxer {
     /// want to avoid repeating.
     pub fn seek_strategy(&self) -> Option<SeekStrategy> {
         self.last_seek_strategy
+    }
+
+    /// Every Segment (EBML Document) the demuxer has met so far, in
+    /// input order: the first one from `open`, each chained one from the
+    /// moment the packet walk reaches it. See [`SegmentRecord`].
+    pub fn segments(&self) -> &[SegmentRecord] {
+        &self.segments
+    }
+
+    /// 0-based index into [`Self::segments`] of the Segment the packet
+    /// walk is in.
+    pub fn current_segment(&self) -> usize {
+        self.segment_index
+    }
+
+    /// A counter that moves each time a chained Segment's `Tracks`
+    /// changed the parameters of a stream (picture size, sample rate,
+    /// channel count, codec configuration record) — RFC 9559 §23.2
+    /// places such changes at a Segment boundary. [`Demuxer::streams`]
+    /// reflects the Segment being read; a consumer compares this counter
+    /// between packets to learn when to look again.
+    pub fn stream_params_generation(&self) -> u64 {
+        self.stream_params_generation
+    }
+
+    /// Offset of the unfinished element the most recent
+    /// [`Demuxer::next_packet`] stopped in front of, when it ended on
+    /// one: the input has the shape of a file that is still being
+    /// written (unknown-size Segment or Cluster) and stops partway
+    /// through an element. `next_packet` reported `Error::Eof` and left
+    /// the reader on that element, so a later call reads it again once
+    /// the writer has caught up. `None` when the last call returned a
+    /// packet or ended at a real end.
+    ///
+    /// The offset is where the walk resumes. That is past the current
+    /// end of the input when the walk was stepping over an element (a
+    /// `Void`, an element it does not read) whose declared end has not
+    /// been written yet: the walk then waits for the element after it.
+    pub fn incomplete_tail(&self) -> Option<u64> {
+        self.incomplete_tail
     }
 
     /// Opt in to hunting for a `Cues` element the open did not find —
@@ -13785,6 +15034,10 @@ impl MkvDemuxer {
     /// error met on the walk; resilient ones report `Ok(false)` instead.
     /// The source's own failure is returned by both.
     pub fn scan_for_cues(&mut self) -> Result<bool> {
+        self.with_first_segment(Self::scan_for_cues_first_segment)
+    }
+
+    fn scan_for_cues_first_segment(&mut self) -> Result<bool> {
         if !self.cues.is_empty() {
             return Ok(true);
         }
@@ -13851,6 +15104,8 @@ impl MkvDemuxer {
                     self.cues_cut = true;
                 }
                 cues.sort_by(|a, b| a.track.cmp(&b.track).then(a.time.cmp(&b.time)));
+                cues.shrink_to_fit();
+                points.shrink_to_fit();
                 self.cues = cues;
                 self.cue_points = points;
                 return Ok(());
@@ -14141,7 +15396,7 @@ impl MkvDemuxer {
     /// the keyframe's Block inside the Cluster the way
     /// `apply_cue_relative_position` lands on a Cue's Block.
     fn land_on_keyframe(&mut self, stream_index: u32, kf: ScanKeyframe) -> Result<i64> {
-        self.reset_packet_queue();
+        self.reset_after_seek();
         if kf.at_cluster_start {
             self.input.seek(SeekFrom::Start(kf.cluster))?;
             self.cluster_state = ClusterState::Idle;
@@ -14155,6 +15410,7 @@ impl MkvDemuxer {
             body_start: kf.body_start,
             body_end: kf.body_end,
             cluster_timecode: kf.cluster_timecode,
+            unknown_size: kf.unknown_size,
         };
         Ok(self.ticks_to_stream_pts(stream_index, kf.time.max(0) as u64))
     }
@@ -14230,12 +15486,343 @@ impl MkvDemuxer {
         Ok(())
     }
 
+    /// Record a recovery: kept up to [`MAX_DAMAGE_EVENTS`], counted
+    /// always.
+    fn record_damage(&mut self, event: DamageEvent) {
+        self.damage_events.push(event);
+    }
+
+    /// The input is in the shape a writer leaves while it is still
+    /// writing: the Segment, or the Cluster being read, has the
+    /// unknown-size VINT (RFC 9559 §23.2).
+    fn live_shape(&self) -> bool {
+        self.segment_unknown_size
+            || matches!(
+                self.cluster_state,
+                ClusterState::InCluster {
+                    unknown_size: true,
+                    ..
+                }
+            )
+    }
+
+    /// Re-measure the input behind an unknown-size Segment; `true` when
+    /// it has grown past the end recorded so far (which is then moved).
+    /// The reader position is kept.
+    fn input_grew(&mut self) -> Result<bool> {
+        if !self.segment_unknown_size {
+            return Ok(false);
+        }
+        let cur = self.input.stream_position()?;
+        let end = self.input.seek(SeekFrom::End(0))?;
+        self.input.seek(SeekFrom::Start(cur))?;
+        if end > self.segment_data_end {
+            self.segment_data_end = end;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn capture_segment_ctx(&self) -> SegmentCtx {
+        SegmentCtx {
+            segment_index: self.segment_index,
+            segment_data_start: self.segment_data_start,
+            segment_data_end: self.segment_data_end,
+            segment_unknown_size: self.segment_unknown_size,
+            track_index_by_number: self.track_index_by_number.clone(),
+            chain: self.chain,
+        }
+    }
+
+    fn apply_segment_ctx(&mut self, ctx: SegmentCtx) {
+        self.segment_index = ctx.segment_index;
+        self.segment_data_start = ctx.segment_data_start;
+        self.segment_data_end = ctx.segment_data_end;
+        self.segment_unknown_size = ctx.segment_unknown_size;
+        self.track_index_by_number = ctx.track_index_by_number;
+        self.chain = ctx.chain;
+    }
+
+    /// Put the first Segment's walk context back (seeks address the
+    /// first Segment). No-op while still reading it.
+    fn return_to_first_segment(&mut self) {
+        if self.segment_index != 0
+            && let Some(first) = self.first_segment.as_deref().cloned()
+        {
+            self.apply_segment_ctx(first);
+            self.cluster_state = ClusterState::Idle;
+        }
+    }
+
+    /// Run `f` with the first Segment's context in place, then restore
+    /// the context of the Segment being read (index audits and the Cues
+    /// hunt address the first Segment and restore the reader position
+    /// themselves).
+    fn with_first_segment<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        if self.segment_index == 0 {
+            return f(self);
+        }
+        let Some(first) = self.first_segment.as_deref().cloned() else {
+            return f(self);
+        };
+        let current = self.capture_segment_ctx();
+        self.apply_segment_ctx(first);
+        let out = f(self);
+        self.apply_segment_ctx(current);
+        out
+    }
+
+    /// Try to start reading the EBML Document whose header is at `pos`
+    /// (the reader is positioned there). `Ok(true)`: the walk context
+    /// now describes that document's Segment and the reader stands on
+    /// its first child. `Ok(false)`: nothing readable as a Matroska
+    /// document is there (yet); the reader is back at `pos`.
+    fn enter_chained_document(&mut self, pos: u64) -> Result<bool> {
+        if self.chain_refused_at == Some(pos) {
+            return Ok(false);
+        }
+        let (data_start, size) = match self.read_chained_headers() {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                self.chain_refused_at = Some(pos);
+                self.input.seek(SeekFrom::Start(pos))?;
+                return Ok(false);
+            }
+            // Short or unreadable: may simply not be written yet.
+            Err(_) => {
+                self.input.seek(SeekFrom::Start(pos))?;
+                return Ok(false);
+            }
+        };
+        if self.first_segment.is_none() {
+            self.first_segment = Some(Box::new(self.capture_segment_ctx()));
+        }
+        let base_scale_ns = self.timecode_scale_ns.max(1);
+        let unknown_size = size == VINT_UNKNOWN_SIZE;
+        // A document met before (a seek went back to the first Segment
+        // and the walk came forward again) keeps its place on the
+        // timeline; a new one starts where everything read so far ends.
+        let index = match self.segments.iter().position(|r| r.document_offset == pos) {
+            Some(i) => i,
+            None => {
+                let declared_end = self
+                    .segments
+                    .last()
+                    .map_or(0, |r| r.start_ns.saturating_add(r.duration_ns.unwrap_or(0)));
+                let read_end = (self.max_end_out.max(0) as u64).saturating_mul(base_scale_ns);
+                self.segments.push(SegmentRecord {
+                    document_offset: pos,
+                    data_offset: data_start,
+                    unknown_size,
+                    timestamp_scale_ns: 1_000_000,
+                    start_ns: declared_end.max(read_end),
+                    duration_ns: None,
+                    track_map: Vec::new(),
+                });
+                self.segments.len() - 1
+            }
+        };
+        let cur = self.input.stream_position()?;
+        let input_end = self.input.seek(SeekFrom::End(0))?;
+        self.input.seek(SeekFrom::Start(cur))?;
+        self.segment_index = index;
+        self.segment_data_start = data_start;
+        self.segment_unknown_size = unknown_size;
+        self.segment_data_end = if unknown_size {
+            input_end
+        } else if self.resilient {
+            data_start.saturating_add(size).min(input_end)
+        } else {
+            data_start.saturating_add(size)
+        };
+        // No Block of the new Segment maps to a stream until its Tracks
+        // element has been read.
+        self.track_index_by_number.clear();
+        self.chain = Some(ChainState {
+            offset_ns: self.segments[index].start_ns,
+            scale_ns: self.segments[index].timestamp_scale_ns,
+            base_scale_ns,
+        });
+        self.cluster_state = ClusterState::Idle;
+        Ok(true)
+    }
+
+    /// Read an EBML Header (RFC 8794 §11.2) and the Segment header that
+    /// follows it. `Some((segment data start, segment size))` for a
+    /// Matroska / WebM document.
+    fn read_chained_headers(&mut self) -> Result<Option<(u64, u64)>> {
+        let hdr = read_element_header(&mut *self.input)?;
+        if hdr.id != ids::EBML_HEADER || hdr.size == VINT_UNKNOWN_SIZE {
+            return Ok(None);
+        }
+        let end = self.input.stream_position()?.saturating_add(hdr.size);
+        let mut doc_type = String::from("matroska");
+        while self.input.stream_position()? < end {
+            let e = read_element_header(&mut *self.input)?;
+            if e.id == ids::EBML_DOC_TYPE {
+                doc_type = read_string(&mut *self.input, e.size as usize)?;
+            } else {
+                skip(&mut *self.input, e.size)?;
+            }
+        }
+        if doc_type != "matroska" && doc_type != "webm" {
+            return Ok(None);
+        }
+        self.input.seek(SeekFrom::Start(end))?;
+        // Global elements (Void, RFC 8794 §11.3.2) may sit at Root Level.
+        for _ in 0..16 {
+            let seg = read_element_header(&mut *self.input)?;
+            if seg.id == ids::SEGMENT {
+                return Ok(Some((self.input.stream_position()?, seg.size)));
+            }
+            if seg.id != ids::VOID || seg.size == VINT_UNKNOWN_SIZE {
+                return Ok(None);
+            }
+            skip(&mut *self.input, seg.size)?;
+        }
+        Ok(None)
+    }
+
+    /// `Info` of a chained Segment: its `TimestampScale` and `Duration`.
+    fn apply_chained_info(&mut self, size: u64) -> Result<()> {
+        let end = self.input.stream_position()?.saturating_add(size);
+        let mut info = SegmentInfo::default();
+        let mut scratch = Vec::new();
+        let mut budget = Budget::new(MAX_INFO_BYTES, "MKV: Info exceeds its 1 MiB budget");
+        parse_info(&mut *self.input, end, &mut info, &mut scratch, &mut budget)?;
+        self.input.seek(SeekFrom::Start(end))?;
+        let scale = if info.timecode_scale == 0 {
+            1_000_000
+        } else {
+            info.timecode_scale
+        };
+        if let Some(c) = self.chain.as_mut() {
+            c.scale_ns = scale;
+        }
+        if let Some(r) = self.segments.get_mut(self.segment_index) {
+            r.timestamp_scale_ns = scale;
+            r.duration_ns = (info.duration.is_finite() && info.duration > 0.0)
+                .then_some((info.duration * scale as f64) as u64);
+        }
+        Ok(())
+    }
+
+    /// `Tracks` of a chained Segment: map each `TrackEntry` onto a
+    /// stream of the first Segment and refresh that stream's parameters.
+    fn apply_chained_tracks(&mut self, size: u64) -> Result<()> {
+        let end = self.input.stream_position()?.saturating_add(size);
+        let mut tracks: Vec<TrackEntry> = Vec::new();
+        let mut budget = Budget::new(
+            MAX_TRACKS_BYTES as usize,
+            "MKV: Tracks records exceed their 32 MiB budget",
+        );
+        parse_tracks(&mut *self.input, end, &mut tracks, &mut budget)?;
+        self.input.seek(SeekFrom::Start(end))?;
+        let n = self.streams.len();
+        let mut taken = vec![false; n];
+        let mut map: Vec<(u64, Option<u32>)> = Vec::with_capacity(tracks.len());
+        let fits = |d: &Self, idx: usize, t: &TrackEntry| {
+            d.stream_track_identity
+                .get(idx)
+                .is_some_and(|(codec, kind)| *codec == t.codec_id_string && *kind == t.track_type)
+        };
+        // Same TrackNumber first, then any free stream of the same kind
+        // and codec.
+        for t in &tracks {
+            let by_number = self
+                .track_number_by_index
+                .iter()
+                .position(|&num| num == t.number)
+                .filter(|&idx| !taken[idx] && fits(self, idx, t));
+            if let Some(idx) = by_number {
+                taken[idx] = true;
+            }
+            map.push((t.number, by_number.map(|i| i as u32)));
+        }
+        for (t, slot) in tracks.iter().zip(map.iter_mut()) {
+            if slot.1.is_none()
+                && let Some(idx) = (0..n).find(|&idx| !taken[idx] && fits(self, idx, t))
+            {
+                taken[idx] = true;
+                slot.1 = Some(idx as u32);
+            }
+        }
+        let mut changed = false;
+        self.track_index_by_number.clear();
+        for (t, &(number, mapped)) in tracks.iter().zip(map.iter()) {
+            let Some(idx) = mapped else { continue };
+            self.track_index_by_number.insert(number, idx);
+            let i = idx as usize;
+            if let Some(slot) = self.default_duration_ns.get_mut(i) {
+                *slot = t.timing_raw.default_duration.filter(|&d| d > 0);
+            }
+            let params = &mut self.streams[i].params;
+            let before = (
+                params.width,
+                params.height,
+                params.sample_rate,
+                params.channels,
+                params.extradata.clone(),
+            );
+            let stripped = strip_compat_header(&t.codec_id_string, &t.codec_private);
+            params.extradata = match params.codec_id.as_str() {
+                "flac" if stripped.starts_with(b"fLaC") => stripped[4..].to_vec(),
+                _ => stripped,
+            };
+            if t.track_type == ids::TRACK_TYPE_VIDEO {
+                params.width = Some(t.width as u32);
+                params.height = Some(t.height as u32);
+                if let Some((w, h)) = video_config::cropped_dimensions_from_config(
+                    params.codec_id.as_str(),
+                    &params.extradata,
+                ) {
+                    params.width = Some(w);
+                    params.height = Some(h);
+                }
+                if let Some(dd) = t.timing_raw.default_duration {
+                    params.frame_rate = video_config::frame_rate_from_default_duration(dd);
+                }
+            }
+            if t.track_type == ids::TRACK_TYPE_AUDIO {
+                params.sample_rate = Some(t.sample_rate.round() as u32);
+                params.channels = Some(t.channels as u16);
+            }
+            changed |= before
+                != (
+                    params.width,
+                    params.height,
+                    params.sample_rate,
+                    params.channels,
+                    params.extradata.clone(),
+                );
+        }
+        if changed {
+            self.stream_params_generation += 1;
+        }
+        if let Some(r) = self.segments.get_mut(self.segment_index) {
+            r.track_map = map;
+        }
+        Ok(())
+    }
+
     fn advance(&mut self) -> Result<()> {
         match self.cluster_state {
             ClusterState::Ended => Err(Error::Eof),
             ClusterState::Idle => {
                 let pos = self.input.stream_position()?;
                 if pos >= self.segment_data_end {
+                    // The end of an unknown-size Segment is only the
+                    // input length measured so far; the end of a bounded
+                    // one may be followed by another EBML Document (RFC
+                    // 8794 §9 EBML Stream, RFC 9559 §23.2 concatenated
+                    // Segments).
+                    if self.segment_unknown_size && self.input_grew()? {
+                        return Ok(());
+                    }
+                    if !self.segment_unknown_size && self.enter_chained_document(pos)? {
+                        return Ok(());
+                    }
                     return Err(Error::Eof);
                 }
                 let e = read_element_header(&mut *self.input)?;
@@ -14258,6 +15845,27 @@ impl MkvDemuxer {
                     }
                 }
                 match e.id {
+                    ids::EBML_HEADER => {
+                        // Root-Level EBML Header inside an unknown-size
+                        // Segment: the next EBML Document starts here
+                        // (RFC 8794 §9).
+                        self.input.seek(SeekFrom::Start(pos))?;
+                        if self.enter_chained_document(pos)? {
+                            return Ok(());
+                        }
+                        // Not a Matroska document — nothing more to read.
+                        self.input.seek(SeekFrom::Start(pos))?;
+                        self.segment_data_end = pos;
+                        self.segment_unknown_size = false;
+                        self.chain_refused_at = Some(pos);
+                        Err(Error::Eof)
+                    }
+                    ids::INFO if self.segment_index > 0 && e.size != VINT_UNKNOWN_SIZE => {
+                        self.apply_chained_info(e.size)
+                    }
+                    ids::TRACKS if self.segment_index > 0 && e.size != VINT_UNKNOWN_SIZE => {
+                        self.apply_chained_tracks(e.size)
+                    }
                     ids::CLUSTER => {
                         let body_start = self.input.stream_position()?;
                         let is_unknown_size = e.size == VINT_UNKNOWN_SIZE;
@@ -14275,12 +15883,29 @@ impl MkvDemuxer {
                         // Start checking the Cluster's leading CRC-32 child
                         // if present (RFC 8794 §11.3.1, RFC 9559 §6.2); the
                         // CRC is computed as the walk below reads the body.
-                        self.validate_cluster_crc(body_start, body_end, is_unknown_size)?;
+                        self.validate_cluster_crc(
+                            body_start,
+                            body_start.saturating_add(e.size),
+                            is_unknown_size,
+                        )?;
                         self.register_cluster_record(body_start);
+                        self.walk_cluster = (self.segment_index == 0
+                            && self.cues.is_empty()
+                            && self.walk_log.len() < MAX_CLUSTER_MAP)
+                            .then_some((
+                                pos,
+                                (!is_unknown_size).then_some(body_start.saturating_add(e.size)),
+                            ));
+                        if self.first_cluster_offset.is_none() && self.segment_index == 0 {
+                            // Opened before the writer had produced a
+                            // Cluster: this is the first one.
+                            self.first_cluster_offset = Some(pos);
+                        }
                         self.cluster_state = ClusterState::InCluster {
                             body_start,
                             body_end,
                             cluster_timecode: 0,
+                            unknown_size: is_unknown_size,
                         };
                         Ok(())
                     }
@@ -14298,25 +15923,42 @@ impl MkvDemuxer {
                         self.apply_mid_stream_tags(e.size)?;
                         Ok(())
                     }
-                    ids::CUES | ids::ATTACHMENTS | ids::CHAPTERS => {
-                        // Skip — not packet data.
-                        skip(&mut *self.input, e.size)?;
-                        Ok(())
-                    }
-                    _ => {
-                        // Unknown element at top level — skip it.
-                        skip(&mut *self.input, e.size)?;
-                        Ok(())
-                    }
+                    // Not packet data (Cues / Attachments / Chapters), or
+                    // an element this reader does not know: step over it.
+                    _ => self.step_over(e.size, self.segment_data_end),
                 }
             }
             ClusterState::InCluster {
                 body_start,
                 body_end,
                 cluster_timecode,
+                unknown_size,
             } => {
                 let pos = self.input.stream_position()?;
                 if pos >= body_end {
+                    // An unknown-size Cluster has no end of its own: what
+                    // was recorded is the input length when it was
+                    // opened. If the input has grown since (a capture
+                    // still being written), keep walking the same
+                    // Cluster.
+                    // Cluster — and stay in it when it has not: the next
+                    // bytes to arrive belong to this Cluster until a
+                    // Top-Level element says otherwise.
+                    if unknown_size
+                        && self.segment_unknown_size
+                        && body_end >= self.segment_data_end
+                    {
+                        if !self.input_grew()? {
+                            return Err(Error::Eof);
+                        }
+                        if let ClusterState::InCluster {
+                            ref mut body_end, ..
+                        } = self.cluster_state
+                        {
+                            *body_end = self.segment_data_end;
+                        }
+                        return Ok(());
+                    }
                     self.cluster_state = ClusterState::Idle;
                     return Ok(());
                 }
@@ -14339,13 +15981,24 @@ impl MkvDemuxer {
                 }
                 match e.id {
                     ids::TIMECODE => {
-                        let v = read_uint(&mut *self.input, e.size as usize)? as i64;
+                        let v = cluster_ticks(read_uint(&mut *self.input, e.size as usize)?);
                         if let ClusterState::InCluster {
                             ref mut cluster_timecode,
                             ..
                         } = self.cluster_state
                         {
                             *cluster_timecode = v;
+                        }
+                        // What the walk passes, a later Cues-less seek
+                        // need not search for.
+                        if let Some((offset, next)) = self.walk_cluster.take() {
+                            let at = ClusterProbe {
+                                offset,
+                                timestamp: v.max(0) as u64,
+                                next,
+                            };
+                            self.walk_log.push((at, self.walk_contiguous));
+                            self.walk_contiguous = true;
                         }
                     }
                     ids::POSITION => {
@@ -14387,30 +16040,108 @@ impl MkvDemuxer {
                         self.record_cluster_encrypted_block(body_start, pos, e.size)?;
                     }
                     ids::SIMPLE_BLOCK => {
+                        let block_end = self.input.stream_position()?.saturating_add(e.size);
+                        let limit = (!unknown_size).then_some(body_end);
                         let mut budget = block_budget();
-                        if let Some(bytes) = self.read_block_if_active(&mut budget, e.size)? {
-                            self.queue_block_packets(bytes, cluster_timecode, pos)?;
+                        // A SimpleBlock never carries BlockAdditions or
+                        // the BlockGroup meta children (RFC 9559
+                        // §5.1.3.5.2).
+                        let queued = match self.read_block(e.size, limit, &mut budget) {
+                            Ok(Some(block)) => self.queue_block_packets_with(
+                                block,
+                                cluster_timecode,
+                                None,
+                                None,
+                                None,
+                                None,
+                                pos,
+                            ),
+                            Ok(None) => Ok(()),
+                            Err(err) => Err(err),
+                        };
+                        if let Err(err) = queued {
+                            // Bytes that are not there (yet), or a Block
+                            // declared past the end of its Cluster, are
+                            // the stream's problem, not this Block's.
+                            if !self.resilient || is_short_read(&err) || block_end > body_end {
+                                return Err(err);
+                            }
+                            // The element itself was whole; only what is
+                            // inside does not parse. A resilient reader
+                            // loses that Block and nothing else.
+                            self.input.seek(SeekFrom::Start(block_end))?;
+                            self.record_damage(DamageEvent {
+                                kind: DamageKind::DamagedBlock,
+                                offset: pos,
+                                resumed_at: Some(block_end),
+                                bytes_skipped: block_end.saturating_sub(pos),
+                            });
                         }
                     }
                     ids::BLOCK_GROUP => {
                         let bg_end = self.input.stream_position()?.saturating_add(e.size);
-                        self.parse_block_group(bg_end, cluster_timecode, pos)?;
+                        if let Err(err) = self.parse_block_group(bg_end, cluster_timecode, pos) {
+                            // Same as above, when the BlockGroup lies
+                            // wholly inside the Cluster and the input.
+                            if !self.resilient
+                                || is_short_read(&err)
+                                || bg_end > body_end
+                                || bg_end > self.segment_data_end
+                            {
+                                return Err(err);
+                            }
+                            self.input.seek(SeekFrom::Start(bg_end))?;
+                            self.record_damage(DamageEvent {
+                                kind: DamageKind::DamagedBlock,
+                                offset: pos,
+                                resumed_at: Some(bg_end),
+                                bytes_skipped: bg_end.saturating_sub(pos),
+                            });
+                        }
                     }
                     // An unknown-size Cluster (body_end == segment_data_end)
                     // terminates when a sibling Segment-child element is
                     // encountered. Rewind to the start of that element and
                     // fall back to Idle so the outer loop can dispatch it.
-                    id if CLUSTER_SIBLING_IDS.contains(&id) => {
+                    id if CLUSTER_SIBLING_IDS.contains(&id)
+                        || id == ids::EBML_HEADER
+                        || id == ids::SEGMENT =>
+                    {
                         self.input.seek(SeekFrom::Start(pos))?;
                         self.cluster_state = ClusterState::Idle;
                     }
-                    _ => skip(&mut *self.input, e.size)?,
+                    _ => self.step_over(e.size, body_end)?,
                 }
                 // The child just read may have been the Cluster's last.
                 self.finish_cluster_crc();
                 Ok(())
             }
         }
+    }
+
+    /// Step over the body (`size` bytes from the reader's position) of
+    /// an element the packet walk does not read.
+    ///
+    /// A resilient reader first checks the size against `parent_end`: an
+    /// element cannot run past its parent, so one that claims to (or
+    /// claims an unknown size, which only Segment and Cluster may) is
+    /// damage — a corrupt size, or bytes that are not an element at all
+    /// — and stepping over it would carry the reader past everything
+    /// that could still be recovered. It is reported as an error
+    /// instead, and the caller resynchronises on the next Cluster.
+    ///
+    /// The strict reader takes the size as written, as it always has.
+    fn step_over(&mut self, size: u64, parent_end: u64) -> Result<()> {
+        if self.resilient {
+            let end = self.input.stream_position()?.saturating_add(size);
+            if size == VINT_UNKNOWN_SIZE || end > parent_end {
+                return Err(Error::invalid(
+                    "MKV: element runs past the end of its parent",
+                ));
+            }
+        }
+        skip(&mut *self.input, size)?;
+        Ok(())
     }
 
     /// Read a `BlockGroup` stored at `offset` and ending at `end`, then
@@ -14420,7 +16151,7 @@ impl MkvDemuxer {
     /// read or stored.
     fn parse_block_group(&mut self, end: u64, cluster_timecode: i64, offset: u64) -> Result<()> {
         let mut budget = block_budget();
-        let mut block_bytes: Option<Vec<u8>> = None;
+        let mut block: Option<BlockRead> = None;
         let mut duration: Option<i64> = None;
         let mut is_keyframe = true;
         let mut additions: Option<std::sync::Arc<Vec<BlockAddition>>> = None;
@@ -14430,7 +16161,9 @@ impl MkvDemuxer {
             let e_end = child_end(&mut *self.input, e.size, end)?;
             match e.id {
                 ids::BLOCK => {
-                    block_bytes = self.read_block_if_active(&mut budget, e.size)?;
+                    let block_end = self.input.stream_position()?.saturating_add(e.size);
+                    block = self.read_block(e.size, Some(end), &mut budget)?;
+                    self.input.seek(SeekFrom::Start(block_end))?;
                 }
                 ids::BLOCK_DURATION => {
                     duration = Some(read_uint(&mut *self.input, e.size as usize)? as i64);
@@ -14488,7 +16221,7 @@ impl MkvDemuxer {
                 _ => skip(&mut *self.input, e.size)?,
             }
         }
-        if let Some(b) = block_bytes {
+        if let Some(b) = block {
             // A Block carries no keyframe bit: a BlockGroup without a
             // ReferenceBlock (RFC 9559 §5.1.3.5.5) holds a keyframe.
             let meta = if meta.is_empty() {
@@ -14508,69 +16241,78 @@ impl MkvDemuxer {
         }
         Ok(())
     }
-    fn read_block_if_active(&mut self, budget: &mut Budget, size: u64) -> Result<Option<Vec<u8>>> {
-        let Some(mask) = self.active_stream_mask.as_ref() else {
-            return budget.read(&mut *self.input, size).map(Some);
+
+    /// Read the fixed head of a Block / SimpleBlock body of `size` bytes
+    /// (RFC 9559 §10.1 / §10.2) and then its data — unless the Block is
+    /// for a track nobody reads, in which case the data is stepped over
+    /// without being read. `None`: nothing to hand out.
+    ///
+    /// `limit` is the end of the enclosing element when that is known
+    /// (a bounded Cluster, a BlockGroup): a Block declared to run past
+    /// it is refused before anything is read or skipped, so a forged
+    /// size can neither swallow the elements that follow as payload nor
+    /// park the reader beyond them.
+    fn read_block(
+        &mut self,
+        size: u64,
+        limit: Option<u64>,
+        budget: &mut Budget,
+    ) -> Result<Option<BlockRead>> {
+        let start = self.input.stream_position()?;
+        let end = start.saturating_add(size);
+        if limit.is_some_and(|l| end > l) || !self.input.has_bytes_to(end)? {
+            return Err(Error::from(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "MKV: Block runs past the end of its parent or of the input",
+            )));
+        }
+        let (track_number, width) = read_vint(&mut *self.input, false).map_err(malformed)?;
+        if (width as u64).saturating_add(3) > size {
+            // The element is too short to hold a Block head: its
+            // contents are malformed, not missing.
+            return Err(Error::invalid("MKV: Block shorter than its header"));
+        }
+        let mut rest = [0u8; 3];
+        self.input.read_exact(&mut rest)?;
+        let stream_idx = match self.track_index_by_number.get(&track_number) {
+            Some(&i) if self.stream_wanted(i) => i,
+            // Unknown track, or a stream the consumer said it will not
+            // read: skip the payload.
+            _ => {
+                self.input.seek(SeekFrom::Start(end))?;
+                return Ok(None);
+            }
         };
-        if size < 4 || size > MAX_BLOCK_BYTES as u64 {
-            return budget.read(&mut *self.input, size).map(Some);
-        }
-        let mut first = [0u8; 1];
-        self.input.read_exact(&mut first)?;
-        let b0 = first[0];
-        if b0 == 0 {
-            self.input.seek(SeekFrom::Current(-1))?;
-            return budget.read(&mut *self.input, size).map(Some);
-        }
-        let w = (b0.leading_zeros() as usize) + 1;
-        if (size as usize) < w + 3 {
-            self.input.seek(SeekFrom::Current(-1))?;
-            return budget.read(&mut *self.input, size).map(Some);
-        }
-        let mut hdr = [0u8; 8];
-        hdr[0] = b0;
-        if w > 1 {
-            self.input.read_exact(&mut hdr[1..w])?;
-        }
-        let mut track_num = u64::from(b0 & (0xFFu8 >> w));
-        for &b in &hdr[1..w] {
-            track_num = (track_num << 8) | u64::from(b);
-        }
-        let keep = self
-            .track_index_by_number
-            .get(&track_num)
-            .is_some_and(|&si| mask.get(si as usize).copied().unwrap_or(false));
-        if !keep {
-            skip(&mut *self.input, size - w as u64)?;
-            return Ok(None);
-        }
-        let total = size as usize;
-        budget.charge(total)?;
-        let mut stored = Vec::new();
-        stored.reserve_exact(total.min(64 << 10));
-        stored.extend_from_slice(&hdr[..w]);
-        while stored.len() < total {
-            let start = stored.len();
-            let more = (total - start).min(start.max(64 << 10));
-            stored.reserve_exact(more);
-            stored.resize(start + more, 0);
-            self.input.read_exact(&mut stored[start..])?;
-        }
-        Ok(Some(stored))
+        let payload_len = size - width as u64 - 3;
+        let payload_usize = usize::try_from(payload_len).map_err(|_| block_over_budget())?;
+        budget.charge(payload_usize)?;
+        let body = self.input.read_vec(payload_len)?;
+        Ok(Some(BlockRead {
+            stream_idx,
+            timecode_offset: i16::from_be_bytes([rest[0], rest[1]]) as i64,
+            flags: rest[2],
+            body,
+        }))
     }
 
-    fn queue_block_packets(
-        &mut self,
-        bytes: Vec<u8>,
-        cluster_timecode: i64,
-        offset: u64,
-    ) -> Result<()> {
-        // A SimpleBlock's keyframe bit is bit 7 of its flags byte. A
-        // SimpleBlock can never carry BlockAdditions (the element lives
-        // only on BlockGroup, RFC 9559 §5.1.3.5.2) nor the BlockGroup meta
-        // children (ReferenceBlock / ReferencePriority / CodecState /
-        // DiscardPadding).
-        self.queue_block_packets_with(bytes, cluster_timecode, None, None, None, None, offset)
+    /// Whether every frame of this stream is a random access point —
+    /// see [`crate::codec_id::every_frame_is_random_access`].
+    fn every_frame_is_rap(&self, stream_idx: u32) -> bool {
+        self.streams.get(stream_idx as usize).is_some_and(|s| {
+            crate::codec_id::every_frame_is_random_access(
+                s.params.media_type,
+                s.params.codec_id.as_str(),
+            )
+        })
+    }
+
+    /// Whether Blocks of this stream are read at all — see
+    /// [`Demuxer::set_active_streams`].
+    fn stream_wanted(&self, stream_idx: u32) -> bool {
+        match &self.active_stream_mask {
+            None => true,
+            Some(active) => active.get(stream_idx as usize).copied().unwrap_or(false),
+        }
     }
 
     /// De-laces a Block and queues its frames. `group_keyframe` is the
@@ -14580,7 +16322,7 @@ impl MkvDemuxer {
     #[allow(clippy::too_many_arguments)]
     fn queue_block_packets_with(
         &mut self,
-        bytes: Vec<u8>,
+        block: BlockRead,
         cluster_timecode: i64,
         group_keyframe: Option<bool>,
         explicit_duration: Option<i64>,
@@ -14588,24 +16330,15 @@ impl MkvDemuxer {
         meta: Option<std::sync::Arc<BlockGroupMeta>>,
         offset: u64,
     ) -> Result<()> {
-        let mut cur = std::io::Cursor::new(bytes.as_slice());
-        let (track_number, _) = crate::ebml::read_vint(&mut cur, false)?;
-        let mut tc_buf = [0u8; 2];
-        cur.read_exact(&mut tc_buf)?;
-        let timecode_offset = i16::from_be_bytes(tc_buf) as i64;
-        let mut flags_buf = [0u8; 1];
-        cur.read_exact(&mut flags_buf)?;
-        let flags = flags_buf[0];
+        let BlockRead {
+            stream_idx,
+            timecode_offset,
+            flags,
+            body,
+        } = block;
         let lacing = (flags >> 1) & 0x03;
         let container_key = group_keyframe.unwrap_or(flags & 0x80 != 0);
 
-        let stream_idx = match self.track_index_by_number.get(&track_number) {
-            Some(i) => *i,
-            None => return Ok(()), // Skip frames for unknown tracks.
-        };
-
-        // Frame data starts at current cur position.
-        let body_start = cur.position() as usize;
         let si = stream_idx as usize;
         let copies = 1 + if self.apply_track_operations {
             self.virtual_consumers.get(si).map_or(0, Vec::len)
@@ -14616,7 +16349,11 @@ impl MkvDemuxer {
         // frames it holds, each copied once per virtual track. It is read
         // before the Block is queued or waits; an invalid one queues
         // nothing.
-        let (data_start, sizes) = lace_sizes(lacing, &bytes[body_start..])?;
+        let (data_start, sizes) = if lacing == 0 {
+            (0, vec![body.len()])
+        } else {
+            lace_sizes(lacing, &body).map_err(malformed)?
+        };
         let packets = sizes
             .len()
             .checked_mul(copies)
@@ -14644,14 +16381,19 @@ impl MkvDemuxer {
         if self.out_queue.len() + packets > MAX_PROBE_PACKETS {
             // While it waits, the Block holds its stored bytes beside its
             // side data, both within the budget.
-            if bytes.capacity().saturating_add(side_data) > MAX_BLOCK_BYTES {
+            if body.capacity().saturating_add(side_data) > MAX_BLOCK_BYTES {
                 return Err(block_over_budget());
             }
             if !self.timestamps_primed {
                 self.finish_timestamp_probe();
             }
             self.deferred_block = Some(DeferredBlock {
-                bytes,
+                block: BlockRead {
+                    stream_idx,
+                    timecode_offset,
+                    flags,
+                    body,
+                },
                 cluster_timecode,
                 group_keyframe,
                 explicit_duration,
@@ -14665,6 +16407,7 @@ impl MkvDemuxer {
         let mut queued = Vec::with_capacity(packets);
         let time_base = self.streams[si].time_base;
         let track_scale = self.track_timing[si].track_timestamp_scale();
+        let chain = self.chain;
         let block_pts = if cluster_timecode >= 0
             && (timecode_offset >= 0 || cluster_timecode >= -timecode_offset)
         {
@@ -14675,12 +16418,18 @@ impl MkvDemuxer {
             // negative PTS. Duration interpolation starts relative to zero.
             None
         };
-        // A track's CodecDelay moves its timestamps back — see `audio_trim`.
-        let mut block_pts = block_pts.map(|pts| pts.saturating_sub(self.codec_delay_ticks[si]));
+        // A track's CodecDelay moves its timestamps back — see `audio_trim`
+        // and `set_timestamps_as_written`.
+        let delay = self.codec_delay_of(stream_idx);
+        let mut block_pts = block_pts.map(|pts| pts.saturating_sub(delay));
         let trims = self.track_trims[si];
         let own_trim =
             trims.and_then(|t| t.padding(meta.as_ref().and_then(|m| m.discard_padding())));
         let mut pending = self.start_trims[si];
+        let all_padding = explicit_duration == Some(0)
+            && meta
+                .as_ref()
+                .is_some_and(|m| m.discard_padding.is_some_and(|pad| pad != 0));
         let n_frames = sizes.len().max(1) as i128;
         // FFmpeg 2da55bf (libavformat/matroskadec.c 4383–4386) computes the
         // whole Block's duration first: `av_rescale_q(default_duration *
@@ -14688,24 +16437,45 @@ impl MkvDemuxer {
         // of the stream's time base, which includes the TrackTimestampScale.
         // The laces then share it, the integer remainder distributed
         // between them (4392–4393).
+        let default_ns = self
+            .default_duration_ns
+            .get(si)
+            .copied()
+            .flatten()
+            .or(self.track_timing[si].default_duration);
         let block_duration = explicit_duration
             .filter(|&d| d > 0)
             .map(i128::from)
             .or_else(|| {
-                self.track_timing[si].default_duration.and_then(|ns| {
-                    let tb = time_base.as_rational();
-                    timing::rescale_near(
-                        i128::from(ns) * n_frames,
-                        tb.den.into(),
-                        i128::from(tb.num) * 1_000_000_000,
-                    )
+                default_ns.and_then(|ns| match chain {
+                    Some(c) => {
+                        timing::rescale_near(i128::from(ns) * n_frames, 1, i128::from(c.scale_ns.max(1)))
+                    }
+                    None => {
+                        let tb = time_base.as_rational();
+                        timing::rescale_near(
+                            i128::from(ns) * n_frames,
+                            tb.den.into(),
+                            i128::from(tb.num) * 1_000_000_000,
+                        )
+                    }
                 })
             })
             .unwrap_or(0);
-        let mut frame_at = body_start + data_start;
-        for (lace, &size) in sizes.iter().enumerate() {
-            let f = bytes[frame_at..frame_at + size].to_vec();
-            frame_at += size;
+        // An unlaced Block is one frame: move the read buffer directly with
+        // no extra copy. Laced Blocks slice out each frame.
+        let frames = if lacing == 0 {
+            Frames::One(Some(body))
+        } else {
+            let mut list = Vec::with_capacity(sizes.len());
+            let mut at = data_start;
+            for &sz in &sizes {
+                list.push(body[at..at + sz].to_vec());
+                at += sz;
+            }
+            Frames::Many(list.into_iter())
+        };
+        for (lace, f) in frames.enumerate() {
             let i = lace as i128;
             let lace_duration = (block_duration * (i + 1) / n_frames
                 - block_duration * i / n_frames)
@@ -14716,8 +16486,8 @@ impl MkvDemuxer {
             // Block scope (RFC 9559 §5.1.4.1.31.3 bit 0x1) is "all frame
             // contents, excluding lacing data": each de-laced frame is
             // decompressed on its own.
-            let chain = self.frame_decompressions.get(stream_idx as usize);
-            let mut frame_bytes = match chain.and_then(Option::as_ref) {
+            let chain_decomp = self.frame_decompressions.get(si);
+            let mut frame_bytes = match chain_decomp.and_then(Option::as_ref) {
                 Some(chain) => content::decompress(chain, f, budget / copies)
                     .map_err(content::Undo::into_error)?,
                 None if f.len() > budget / copies => return Err(block_over_budget()),
@@ -14734,7 +16504,20 @@ impl MkvDemuxer {
             } else {
                 span
             };
-            let (pts, duration) = self.packet_clocks[si].timestamp(source_pts, span, time_base);
+            let (raw_pts, raw_duration) =
+                self.packet_clocks[si].timestamp(source_pts, span, time_base);
+            let (pts, duration) = match chain {
+                Some(c) => (
+                    raw_pts.map(|p| c.timestamp(p)),
+                    raw_duration.map(|d| c.duration(d)),
+                ),
+                None => (raw_pts, raw_duration),
+            };
+            if let Some(p) = pts {
+                self.max_end_out = self
+                    .max_end_out
+                    .max(p.saturating_add(duration.unwrap_or(0).max(0)));
+            }
             match self.streams[si].params.codec_id.as_str() {
                 "prores" => framing::prores(&mut frame_bytes)?,
                 "wavpack" => {
@@ -14766,8 +16549,13 @@ impl MkvDemuxer {
             // intra-only codec or a non-audio-video track; the Block's
             // keyframe signal otherwise. The Block's own random-access
             // indication travels separately, on its first lace only.
+            let every_frame_rap = self.every_frame_is_rap(stream_idx);
             let keyframe = match self.frame_parsers.get_mut(si).and_then(Option::as_mut) {
-                _ if self.track_codecs.get(si).is_some_and(|c| c.intra_only()) => true,
+                _ if self.track_codecs.get(si).is_some_and(|c| c.intra_only())
+                    || every_frame_rap =>
+                {
+                    true
+                }
                 Some(parser) => parser.keyframe(&frame_bytes, container_key),
                 None => container_key,
             };
@@ -14785,6 +16573,7 @@ impl MkvDemuxer {
             };
             pkt.duration = duration;
             pkt.flags.keyframe = keyframe;
+            pkt.flags.discard = all_padding;
             // BlockAdditions (RFC 9559 §5.1.3.5.2) and the BlockGroup meta
             // children attach to the Block as a whole; every frame de-laced
             // from a laced Block shares the same additions / meta (the spec
@@ -14866,6 +16655,51 @@ impl MkvDemuxer {
     }
 }
 
+/// A Cluster `Timestamp` (RFC 9559 §5.1.3.1, an unsigned integer of up
+/// to 8 octets) as the signed tick count packet timestamps use,
+/// clamped rather than wrapped into the negative range.
+fn cluster_ticks(raw: u64) -> i64 {
+    raw.min(i64::MAX as u64) as i64
+}
+
+/// An error met while parsing bytes that were all read: running out of
+/// them means the contents are malformed, not that the input is short —
+/// which matters to callers that treat a short input as "not written
+/// yet".
+fn malformed(e: Error) -> Error {
+    if is_short_read(&e) {
+        Error::invalid("MKV: Block contents end before its lace or header does")
+    } else {
+        e
+    }
+}
+
+/// A Block / SimpleBlock as read from the input: the stream it belongs
+/// to, the fixed head, and the data after it (the frame, or the lace).
+struct BlockRead {
+    stream_idx: u32,
+    timecode_offset: i64,
+    flags: u8,
+    body: Vec<u8>,
+}
+
+/// The frames of one Block.
+enum Frames {
+    One(Option<Vec<u8>>),
+    Many(std::vec::IntoIter<Vec<u8>>),
+}
+
+impl Iterator for Frames {
+    type Item = Vec<u8>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Frames::One(f) => f.take(),
+            Frames::Many(iter) => iter.next(),
+        }
+    }
+}
+
 // --- Lacing helpers --------------------------------------------------------
 
 /// Where the frames of a Block body laced per `lacing` (RFC 9559 §10.3)
@@ -14925,23 +16759,22 @@ fn fixed_lace_sizes(body: &[u8]) -> Result<(usize, Vec<usize>)> {
 
 fn ebml_lace_sizes(body: &[u8]) -> Result<(usize, Vec<usize>)> {
     let n_frames = body[0] as usize + 1;
-    // RFC 9559 §10.3: lacing never stores a single frame. A one-frame EBML
-    // lace codes no size, so what follows its head could only be read as
-    // some other number of frames.
-    if n_frames < 2 {
-        return Err(Error::invalid(
-            "MKV ebml lacing: a lace holds at least two frames",
-        ));
+    // A lace of one frame carries no sizes at all ("lacing size of each
+    // frame except the last one", RFC 9559 §10.3.3) — the frame is the
+    // rest of the body. §10.3 forbids a writer from lacing a single
+    // frame; a reader still has to take it for what it says.
+    if n_frames == 1 {
+        return Ok((1, vec![body.len() - 1]));
     }
     let mut cur = std::io::Cursor::new(&body[1..]);
     let mut sizes: Vec<i64> = Vec::with_capacity(n_frames);
     // First size: full VINT.
-    let (first, _) = crate::ebml::read_vint(&mut cur, false)?;
+    let (first, _) = read_lace_vint(&mut cur)?;
     sizes.push(first as i64);
     // The other sizes but the last: signed deltas (raw VINT minus
     // mid-of-range bias).
     for _ in 0..n_frames - 2 {
-        let (raw, w) = crate::ebml::read_vint(&mut cur, false)?;
+        let (raw, w) = read_lace_vint(&mut cur)?;
         let bias = ((1i64) << (7 * w as i64 - 1)) - 1;
         let signed = (raw as i64) - bias;
         let prev = *sizes.last().unwrap();
@@ -14970,4 +16803,28 @@ fn ebml_lace_sizes(body: &[u8]) -> Result<(usize, Vec<usize>)> {
         })
         .collect::<Result<Vec<usize>>>()?;
     Ok((pos, sizes))
+}
+
+/// Read a VINT inside an EBML lace (RFC 9559 §10.3.3): the value with
+/// the length marker removed, exactly as stored.
+///
+/// Unlike an Element Data Size, a lace size has no "unknown" encoding:
+/// the all-ones pattern is an ordinary value — Table 37 puts it at the
+/// top of each width's signed range (`1111 1111` is +2^6, the two-octet
+/// all-ones +2^13, and so on), so a frame 64 bytes longer than the one
+/// before it is written exactly that way.
+fn read_lace_vint(cur: &mut std::io::Cursor<&[u8]>) -> Result<(u64, usize)> {
+    let mut first = [0u8; 1];
+    cur.read_exact(&mut first)?;
+    if first[0] == 0 {
+        return Err(Error::invalid("MKV ebml lacing: VINT wider than 8 octets"));
+    }
+    let width = first[0].leading_zeros() as usize + 1;
+    let mut value = (first[0] as u64) & (0xFF >> width);
+    let mut rest = [0u8; 7];
+    cur.read_exact(&mut rest[..width - 1])?;
+    for &b in &rest[..width - 1] {
+        value = (value << 8) | b as u64;
+    }
+    Ok((value, width))
 }

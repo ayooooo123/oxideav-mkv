@@ -231,7 +231,10 @@ them after decoding.
   unknown-size Segment/Cluster both supported.
 - **Seeking, tiered** (`seek_to`, strict and resilient alike; which tier
   landed is readable through `MkvDemuxer::seek_strategy() ->
-  Option<SeekStrategy>`):
+  Option<SeekStrategy>`). The tiers below are how the index gets the
+  reader close; by default `seek_to` then moves on to the requested
+  track's last key frame at or before the target (*Seek landing* below;
+  `SeekPrecision::Index` stops at the tier's own landing):
   1. `SeekStrategy::Cues` — a `Cues` index stored before the first Cluster
      or reached through a `SeekHead` entry (RFC 9559 §6.4): one jump to the
      `CueClusterPosition` of the last `CuePoint` at or before the target.
@@ -1244,7 +1247,42 @@ them after decoding.
 
 ### Muxer (`mux::open` and `mux::open_webm`)
 
-- EBML header + Segment (unknown size) for a streaming-friendly layout.
+- EBML header + Segment. Segment and Clusters are opened with the
+  unknown size in its 8-octet form and, on every layout that can go
+  back (everything but `with_live_streaming`), closed with their real
+  size: `write_trailer` leaves a file with a sized Segment, sized
+  Clusters and a measured `Duration`. A capture that never reaches
+  `write_trailer` keeps the unknown sizes and still reads. (Up to
+  0.0.12 both stayed unknown, written as the 1-octet `0xFF` — valid per
+  RFC 8794 §6.2, and refused as corrupt by a widely used player.)
+- **Remux helpers** for a Matroska → Matroska copy:
+  `MkvMuxer::copy_track_header(stream, &demuxer, source_stream)` carries
+  the `TrackEntry` records `StreamInfo` has no field for (`CodecDelay` /
+  `SeekPreRoll`, `DefaultDuration`, name and flags, the Audio and Video
+  children, `Colour`, `Projection`, `MaxBlockAdditionID` and mappings),
+  `copy_chapters_and_attachments(&mut demuxer)` queues the first
+  edition's chapters and every attached file, and
+  `write_packet_from(&packet, &demuxer)` writes a packet together with
+  its Block's `BlockAdditions` and `DiscardPadding`.
+  `examples/remux.rs` is the whole loop.
+- **`Muxer::set_metadata`**: the flat pairs `Demuxer::metadata()` lists
+  go back in — `title` → `Info\Title`, `track:<n>:codec_delay_ns` /
+  `track:<n>:seek_pre_roll_ns` → that track's `CodecDelay` /
+  `SeekPreRoll`, `tag:track:<n>:<name>` → a track-targeted `SimpleTag`,
+  any other free key → a global `SimpleTag` (`TagName` upper-cased).
+  `muxer` / `encoder` / `date` / `duration`, per-track `duration`
+  statistics and the `chapter:` / `attachment:` / `tag:edition:` /
+  `tag:chapter:` / `tag:attachment:` families are accepted and not
+  stored (`carries_metadata_key` says which). So a caller that only
+  knows the `Demuxer` / `Muxer` traits keeps title, tags and audio
+  priming across a copy.
+- **`BlockDuration` where a reader needs it** (§5.1.3.5.3): a packet
+  with a duration is written as a `BlockGroup` carrying it when the
+  track is a subtitle track, or when the duration differs from the
+  track's `DefaultDuration` (the shortened last frame of an audio
+  track). Everything else stays a `SimpleBlock`. An Opus packet without
+  a duration gets the one its TOC implies, converted to the stream time
+  base.
 - **`DocTypeExtension` on write** (RFC 8794 §11.2.9..§11.2.11):
   `MkvMuxer::set_doc_type_extensions(Vec<DocTypeExtension>)` queues the
   EBML-header extension declarations, emitted after `DocTypeReadVersion` in
@@ -1258,24 +1296,73 @@ them after decoding.
   common case. Pairs symmetrically with `MkvDemuxer::ebml_header`.
 - Fixed-size `SeekHead` at the start of the Segment with Seek entries
   for `Info`, `Tracks`, and `Cues` - so players that pre-walk the
-  SeekHead (mpv, Chromium) jump straight to Cues without scanning. The
+  SeekHead jump straight to Cues without scanning. The
   Cues `SeekPosition` is patched in `write_trailer`; if no packets were
   written, the Cues entry is rewritten as a Void filler.
+- A video track whose `CodecParameters::frame_rate` is set is written
+  with the matching `DefaultDuration` (§5.1.4.1.13) unless
+  `set_track_timing` gave one.
 - `Info` (1 ms `TimecodeScale`), `Tracks`, rolling `Cluster`s with
   `SimpleBlock` payload, budgeted per RFC 9559 §25.1 ("no more than
   five seconds or five megabytes of content"): a new Cluster starts
   when the open one would pass 5 s **or** once its Block content
   reaches 5 MB (so a high-bitrate stream rotates on bytes long before
   the duration budget; a Cluster exceeds the byte budget by at most
-  one Block). `MkvMuxer::with_cluster_limits(max_duration_ms,
+  one Block and the audio packet that was waiting). The live layout's
+  budgets are 1 s and 32 KiB — what established muxers give a stream
+  that cannot be sought, so that a reader joining it finds a Cluster
+  start soon. `MkvMuxer::with_cluster_limits(max_duration_ms,
   max_bytes)` tunes both budgets (duration capped at `i16::MAX` ms —
   the Section 10 signed-16-bit Block-timestamp bound; bytes floored at
   1024); `cluster_limits()` reads them back. Smaller budgets buy finer
   seek granularity and a smaller damage blast radius per broken
-  Cluster at the cost of per-Cluster overhead.
+  Cluster at the cost of per-Cluster overhead. A Block whose timestamp
+  is before its Cluster's `Timestamp` (a reordered frame, a track a few
+  ms behind another) gets a negative offset (§10.1) and stays in the
+  Cluster.
+- **Packet placement: the layout established muxers write** (the
+  default, `KeyFramePlacement::Common`; measured, see *Packet
+  placement, measured* below). Packets are written in the order they
+  are given, never reordered. A video key frame starts a new Cluster
+  when the open one already holds more than 4 KiB, and the one audio
+  packet that was given directly before the key frame goes into the
+  new Cluster ahead of it. For that the muxer keeps the most recent
+  audio packet until the next packet arrives — one packet, in every
+  file and layout (the live layout included: an audio packet is on the
+  wire when the call for the packet after it returns; a muxer dropped
+  without its trailer writes it). The Cluster budgets are applied to
+  the packet that arrives, against what the Cluster holds then, so the
+  waiting audio packet starts the new Cluster. A key frame that finds
+  4 KiB or less in the open Cluster stays where it arrived — with
+  Cluster budgets of a fraction of a second, or a few hundred bytes
+  between key frames, key frames sit inside Clusters.
+  `MkvMuxer::with_key_frame_placement` selects the alternatives:
+  `KeyFramePlacement::Guideline` is the WebM container guidelines'
+  muxer section to the letter ("Key frames SHOULD be placed at the
+  beginning of clusters", "Audio blocks that contain the video key
+  frame's timecode SHOULD be in the same cluster as the video key
+  frame block"): every key frame that follows dependent frames of its
+  track starts a Cluster whatever the Cluster holds, with every audio
+  frame still sounding at its timestamp ahead of it, for which the
+  audio packets of a file with video wait for the next video packet
+  (64 at most; none in the live layout); `KeyFramePlacement::Off`
+  (also `with_key_frame_clusters(false)`) leaves the budgets alone in
+  charge and writes every packet when it arrives.
+- **Every audio and subtitle Block is a key frame** (RFC 9559 §10:
+  "Usually, all audio and subtitle BlockGroups or SimpleBlocks are
+  RAPs"; a RAP "MUST set the keyframe flag" in a `SimpleBlock` and its
+  `BlockGroup` "MUST NOT contain a ReferenceBlock"), whatever
+  `Packet::flags.keyframe` says — encoders of such codecs often leave
+  it clear, and a strict player refuses to seek in a file whose audio
+  has no key frame. MLP and TrueHD, whose streams have dependent access
+  units between restart points, keep the flag they are given. The
+  demuxer applies the same rule to what it reads.
 - `Cues` element emitted in `write_trailer` - index entries for every
-  video keyframe and every audio cluster-start, so the resulting file
-  is seekable without a second pass. Each entry carries the full
+  video key frame and, for audio, one every 500 ms at most (§22.1), so
+  the resulting file is seekable without a second pass. A WebM file
+  with a video track lists the video key frames only (guidelines: "The
+  Cues element SHOULD contain only video key frames"; §22.1 allows
+  it). Each entry carries the full
   `CueTrackPositions` sub-tree, symmetric with the demux read surface:
   `CueRelativePosition` (RFC 9559 §5.1.5.1.2.3, recommended by §22.1)
   so seek-aware readers jump straight to the indexed `SimpleBlock`
@@ -1286,8 +1373,7 @@ them after decoding.
   duration. **Subtitle tracks** follow §22.1's stronger recommendation
   ("each subtitle frame SHOULD be referenced by a CuePoint element with
   a CueDuration element"): a `MediaType::Subtitle` track is indexed once
-  per *frame* (each carrying its `CueDuration`), while audio/video keep
-  the once-per-cluster cadence.
+  per *frame* (each carrying its `CueDuration`).
 - Codec-specific fields: `CodecPrivate` normalisation for FLAC (`fLaC`
   magic prepended), Opus `CodecDelay` derived from the `OpusHead`
   pre-skip plus an 80 ms `SeekPreRoll` per the WebM spec.
@@ -1399,16 +1485,18 @@ them after decoding.
   the `Void` in between. Conflicts with `with_live_streaming` in both
   directions (§25.3.4 writes no SeekHead). In-profile under strict
   WebM (`Void` is guidelines-Supported).
-- **Two-pass `Duration` finalization** (RFC 9559 §5.1.2.10): opt-in via
-  `MkvMuxer::with_duration_finalization()`. `write_header` reserves a
+- **Two-pass `Duration` finalization** (RFC 9559 §5.1.2.10): what every
+  non-live muxer does unless `set_duration` supplied the value
+  (`MkvMuxer::with_duration_finalization()` now only records the
+  intent). `write_header` reserves a
   `Duration`-sized `Void` inside `Info` (at the §5.1.2 element-order
   position) and `write_trailer` patches it in place with the *measured*
   duration — the maximum packet end time (`pts + duration`) across all
   streams — then rewrites the Info `CRC-32` payload over the patched
   body (RFC 8794 §11.3.1; skipped in strict WebM mode where no CRC
   child exists). Failure modes are truthful: a crashed producer (no
-  trailer) or a zero-packet mux leaves a harmless `Void`, never a bogus
-  duration. Conflicts are rejected in both directions with
+  trailer), a zero-packet mux or a measured duration of 0 leaves a
+  harmless `Void`, never a bogus duration. Conflicts are rejected in both directions with
   `set_duration` (explicit vs measured) and `with_live_streaming`
   (forward-only output has no known end to patch). Black-box validated:
   a widely-deployed prober reads the patched duration.
@@ -1417,9 +1505,10 @@ them after decoding.
   writes no `Cues` in `write_trailer` ("SeekHead and Cues are useless" in
   a live stream; §23.2 says a stream with neither at its start SHOULD be
   considered non-seekable — the signal a live producer wants to send).
-  Everything other than Clusters still lands before the Clusters, and the
-  Segment / Cluster unknown-size VINTs §23.2 mandates were already the
-  muxer's default, so the output can be cut at any Cluster boundary.
+  Everything other than Clusters still lands before the Clusters, and
+  Segment and Clusters keep the unknown size §23.2 mandates (the other
+  layouts replace it when the element ends), so the output can be cut
+  at any Cluster boundary.
   Combined with `with_cluster_position_hints()`, each Cluster's
   `Position` is written as `0` — the §5.1.3.2 live-stream convention —
   while `PrevSize` stays real. Pairs with the resilient demuxer: a live
@@ -1472,9 +1561,9 @@ them after decoding.
   verifies every emitted master round-trips to a matching stored /
   computed pair. `SeekHead` is deliberately not CRC'd — its Cues entry
   is patched in `write_trailer`, which would invalidate any CRC computed
-  up front. `Cluster` is not CRC'd because the muxer streams Clusters
-  with the unknown-size VINT and RFC 8794 §11.3.1 requires a bounded
-  body for CRC.
+  up front. `Cluster` is not CRC'd: its body is streamed to the sink
+  as it is written, and the leading `CRC-32` child would have to be
+  known before the first Block.
 - **`Video > FlagInterlaced` + `FieldOrder` on write** (RFC 9559
   §5.1.4.1.28.1 + §5.1.4.1.28.2): `MkvMuxer::set_video_interlacing(
   stream_index, FlagInterlaced, Option<FieldOrder>)` queues a per-track
@@ -1760,8 +1849,15 @@ them after decoding.
 - Opt-in **block lacing** on write (RFC 9559 §5.1.4.5.5, §10.3):
   `MkvMuxer::with_block_lacing(LacingMode::{Xiph,Ebml,FixedSize})`
   before `write_header` aggregates same-track, same-keyframe-status
-  consecutive frames (up to 8 per Block, never crossing a cluster
-  boundary) into a single laced `SimpleBlock`. Default stays
+  consecutive audio frames (up to 8 per Block, never crossing a cluster
+  boundary) into a single laced `SimpleBlock`. Only the first frame of a
+  lace has a timestamp (§10.3.5) and readers place the rest one
+  `DefaultDuration` apart, so a frame joins a lace only on an audio
+  track whose `DefaultDuration` is a whole number of ticks
+  (`set_track_timing`) and only when it sits exactly that far after the
+  previous one; video, subtitles, tracks without `DefaultDuration`, a
+  21.33 ms AAC frame and any frame off the grid get a Block of their
+  own. Every timestamp therefore survives a laced copy. Default stays
   `LacingMode::None` (one frame per Block, `FlagLacing = 0`) for
   byte-identical back-compat. When lacing is on, the muxer writes
   `TrackEntry.FlagLacing = 1`, sets the LACING bits in the
@@ -2143,11 +2239,25 @@ them after decoding.
 Matroska `CodecID` string <-> oxideav `CodecId`. Both directions are
 implemented for roundtrip:
 
-- Audio: `A_FLAC`, `A_OPUS`, `A_VORBIS`, `A_PCM/INT/LIT`,
-  `A_PCM/INT/BIG`, `A_PCM/FLOAT/IEEE`, `A_AAC` (+ `MPEG4/LC` /
-  `MPEG2/LC` aliases), `A_MPEG/L3`, `A_AC3`, `A_EAC3`.
+- Audio: `A_FLAC`, `A_OPUS`, `A_VORBIS`, `A_AAC` (+ `MPEG4/LC` /
+  `MPEG2/LC` aliases), `A_MPEG/L3`, `A_MPEG/L2`, `A_MPEG/L1`, `A_AC3`,
+  `A_EAC3`, `A_DTS`, `A_TRUEHD`, `A_MLP`, `A_ALAC` (CodecPrivate = the
+  24-byte `ALACSpecificConfig`, passed as stored).
+- PCM: `A_PCM/INT/LIT`, `A_PCM/INT/BIG` and `A_PCM/FLOAT/IEEE` name a
+  coding and byte order; the track's `BitDepth` selects the codec id —
+  `pcm_u8` / `pcm_s16le` / `pcm_s24le` / `pcm_s32le`, `pcm_s16be` /
+  `pcm_s24be` / `pcm_s32be`, `pcm_f32le` / `pcm_f64le` — and the muxer
+  always writes that `BitDepth`. (Up to 0.0.12 every `A_PCM/INT/LIT`
+  track read as `pcm_s16le` whatever its depth.)
 - Video: `V_VP8`, `V_VP9`, `V_AV1`, `V_MPEG4/ISO/AVC`,
-  `V_MPEGH/ISO/HEVC`, `V_FFV1`, `V_THEORA`.
+  `V_MPEGH/ISO/HEVC`, `V_MPEG4/ISO/ASP` (also `SP` / `AP` on read; the
+  CodecID as read stays on `params.tag` and is written back),
+  `V_MPEG4/MS/V3`, `V_MPEG1`, `V_MPEG2`, `V_MJPEG`, `V_PRORES`,
+  `V_FFV1`, `V_THEORA`, `V_DIRAC`, `V_SNOW`, and `V_UNCOMPRESSED`
+  (`rawvideo`; the layout is the track's `UncompressedFourCC`).
+- `V_PRORES` Blocks hold a ProRes frame from `frame_header()` on; the
+  demuxer puts the `frame_size` / `'icpf'` head (SMPTE RDD 36 §5.1)
+  back so a packet is a whole `frame()`, and the muxer removes it.
 - Compatibility modes (demux): `V_MS/VFW/FOURCC` resolves through the
   BITMAPINFOHEADER `biCompression` FourCC and `A_MS/ACM` through the
   WAVEFORMATEX `wFormatTag` (the SubFormat's legacy tag for
@@ -2158,7 +2268,10 @@ implemented for roundtrip:
   `mkv:acm:0xHHHH` (PCM / A-law / µ-law / `FFV1` / 24-bit `BI_RGB`
   map without a registry).
 - Subtitle: `S_TEXT/UTF8` (subrip), `S_TEXT/SSA`, `S_TEXT/ASS`,
-  `S_TEXT/WEBVTT`, `S_TEXT/USF`, `S_VOBSUB` (DVD), `S_HDMV/PGS` /
+  `S_TEXT/WEBVTT`, the WebM carriage `D_WEBVTT/SUBTITLES` / `CAPTIONS` /
+  `DESCRIPTIONS` / `METADATA` (codec id `webvtt`, the CodecID kept on
+  `params.tag`; a Block is the cue identifier line, the cue settings
+  line, then the payload), `S_TEXT/USF`, `S_VOBSUB` (DVD), `S_HDMV/PGS` /
   `S_HDMV/TEXTST` (Blu-ray), `S_DVBSUB`, `S_KATE`. Subtitle tracks
   surface with `MediaType::Subtitle`; their payload bytes pass through
   unchanged.
@@ -2177,17 +2290,25 @@ the muxer is opened):
    through the compatibility track with that FourCC / tag — so a remux
    of a track no codec claimed is lossless;
 4. `V_MS/VFW/FOURCC` (CodecPrivate = 40-byte `BITMAPINFOHEADER` +
-   extradata) for Motion JPEG (`MJPG`), Cinepak (`CVID`), HuffYUV
-   (`HFYU`), Lagarith (`LAGS`), 24-bit `BI_RGB` (`rgb24`), and any video
-   stream tagged with a FourCC; `A_MS/ACM` (CodecPrivate =
-   `WAVEFORMATEX` + `cbSize` extradata) for `pcm_u8` / `pcm_s24le` /
-   `pcm_s32le` / `pcm_f64le` / A-law / µ-law and any audio stream tagged
-   with a `wFormatTag`.
+   extradata) for Cinepak (`CVID`), HuffYUV (`HFYU`), Lagarith (`LAGS`),
+   24-bit `BI_RGB` (`rgb24`), and any video stream tagged with a FourCC;
+   `A_MS/ACM` (CodecPrivate = `WAVEFORMATEX` + `cbSize` extradata) for
+   `pcm_s64le` / A-law / µ-law and any audio stream tagged with a
+   `wFormatTag`.
+
+A `CodecTag::Matroska` naming one of the CodecIDs kept on read (the
+`D_WEBVTT/*` and `V_MPEG4/ISO/*` ids) comes before rule 1, provided it
+still maps to the stream's codec id.
+
+Not mapped, for want of a staged description of their CodecPrivate /
+Block layout (they read as `mkv:<CodecID>` and remux losslessly):
+`A_TTA1`, `A_WAVPACK4`, `A_REAL/*`, `V_REAL/*`, `V_QUICKTIME`,
+`A_QUICKTIME`.
 
 Anything else is refused with `Error::Unsupported` at open — earlier
 releases wrote an unregistered `X_<codec id>` that no reader resolved
 (files carrying one still read back as `<codec id>`). Pinned by the
-49-row mux → demux → remux matrix in `tests/codec_id_matrix.rs`; the
+64-row mux → demux → remux matrix in `tests/codec_id_matrix.rs`; the
 MJPEG / 24-bit PCM / A-law files it writes decode identically to their
 sources in `ffmpeg`.
 
@@ -2214,21 +2335,228 @@ never rewrites a header to match.
   matroska scores 100 on `probe_matroska` and 0 on `probe_webm`. Files
   with an ambiguous DocType fall through to the matroska entry.
 
+## Black-box interoperability matrix
+
+`tests/foreign_matrix.rs` runs when `ffmpeg` and `ffprobe` are installed
+(it skips otherwise; `mpv` adds a second reader). Everything is
+generated in a temporary directory.
+
+**Foreign → ours, 129 files, 129 pass.** The black-box muxer writes every
+codec it will put in Matroska / WebM — 38 video rows (H.264 with and
+without B-frames, HEVC 8 / 10 bit, AV1, VP8, VP9, MPEG-4 Part 2,
+MPEG-1 / 2, Motion JPEG, FFV1 levels 1 / 3, ProRes, the HuffYUV family
+and 14 more through `V_MS/VFW/FOURCC`, `V_QUICKTIME`, `V_UNCOMPRESSED`,
+raw BGR) and 41 audio rows (AAC LC / HE / 5.1, MP3, MP2, AC-3, E-AC-3,
+DTS, Opus mono / 5.1, Vorbis, FLAC 16 / 24 bit / 8 channels / 96 kHz,
+ALAC, TTA, WavPack, TrueHD, MLP, every native PCM layout, 64-bit PCM,
+A-law, µ-law, four `A_MS/ACM` codecs, RealAudio 14.4) — plus 7 WebM rows
+(VP8 / VP9 / AV1 with Vorbis / Opus, live, DASH, VP8 and VP9 alpha in
+`BlockAdditional`), 36 layout rows (Cues at the end / moved to the front
+/ in reserved space, live, piped, CRC-32 off, three Cluster size limits,
+four Cluster time limits, start at −0.5 s / 10 s / 1 h, VFR, 60 fps,
+29.97 fps, 1 frame, 1 audio packet, 2 minutes, 33×17, 1080p, four
+tracks with languages / titles / flags, HDR colour, sample aspect ratio,
+interlaced, stereo 3D, trimmed Opus, chapters, an attachment) and 7 text
+subtitle rows (SRT, ASS, SSA, plain text, WebVTT in Matroska and WebM,
+SRT next to video). Per track, this crate's reading is compared with the
+black-box reader's: packet count, payload size and CRC-32, timestamp,
+key flag, duration, codec id, dimensions, sample rate, channels,
+language, extradata. Every track is then sought, on the resilient path,
+to six targets from before its first packet to past its last — whatever
+index the file has (Cues at the end, at the front, none on the live and
+piped rows): the landing must be the track's last key frame at or before
+the target and the track's next packet that key frame. Where the reader
+reports something the file does
+not contain, the row says so and states what is checked instead: key
+flags the reader forces on (H.261, H.263, VC-2), extradata it
+synthesises (MPEG-1 / 2, TTA, the EXTENSIBLE extension), payloads it
+rebuilds (WavPack, WebVTT), timestamps before zero, and two
+`V_QUICKTIME` rows it cannot read at all.
+
+**Ours → foreign, 884 copies, 884 pass.** Each file the reader can read
+is demuxed and muxed back in every writer mode — file with the index at
+the end, index at the front, live, a Cluster every 100 ms, a Cluster
+every 2000 bytes, laced audio, a copy through the `Demuxer` / `Muxer`
+traits alone, and the WebM profile for WebM sources. The black-box
+reader must report the same packets (timestamp, duration, key flag,
+size, CRC-32) and stream parameters for the copy as for the source and
+print nothing on its warning channel (a live Segment's "duration
+estimated" notice is the one exception: §23.2 gives a live Segment no
+Duration); this crate must read the copy back to the same packets (and,
+on the two container rows, the same chapters, title and attachment);
+the black-box muxer must accept the file-mode copy as input and its
+stream copy of it must still hold the source's packets (the chain
+foreign → ours → foreign); and the second reader must play the
+file-mode and WebM copies and exit cleanly.
+
+`tests/interop_pins.rs` pins each defect the matrix found on small
+files built in the test, without the tools.
+
+**Strict players, r497.** A second matrix asks what a browser needs.
+20 sources from the black-box encoder (VP9 / VP8 / AV1 with Opus or
+Vorbis, Opus alone at 2.5 / 20 / 60 ms frames, 5.1 Opus, two audio
+tracks, 29.97 fps, 0.5 s to 10 minutes; H.264 with AAC or AC-3, FLAC,
+MP2) are copied through this crate in seven writer modes (file, index
+at the front, live, a Cluster every 100 ms, a Cluster every 2000
+bytes, laced audio, trait-only copy), as Matroska and — for WebM
+sources — as WebM, each with the key-frame flag of every audio packet
+left as read and cleared: 504 files. Each is read by `ffprobe` (packets
+and stream parameters equal to the source's, no warnings), decoded by
+`ffmpeg` from the start and from three seek points (no warnings), and
+every WebM-source file (420) is played in headless Chrome 158 from a
+local page: metadata, playback, five seeks (50 %, 90 %, 10 %, 99 %, 0)
+with playback resuming after each. Then the layout of each file is
+checked directly:
+
+| layout finding | files before | after |
+|---|---|---|
+| audio Block stored as a non-key frame | 238 | 0 |
+| video key frame in the middle of a Cluster, after dependent frames | 236 | 0 |
+| Cluster timestamps going backwards | 200 | 0 |
+| a Cluster of one Block in mid-file | 130 | 0 |
+| WebM `Cues` listing audio next to video | 120 | 0 |
+| any of the above | 408 of 504 | 0 |
+
+The readers themselves were lenient: before the fixes 497 of the 504
+files already passed all three (the seven failures were the AAC copies,
+whose cleared key flags the reader reports as stored), and Chrome 158
+played every file, including those with unflagged Opus — the reported
+refusal of such a file ("demuxer seek failed", Chrome 157) did not
+reproduce here. After: 504 of 504.
+`tests/random_access_tracks.rs` and `tests/mux_key_frame_clusters.rs`
+pin the layout rules without the tools. The r497 muxer is today's
+`KeyFramePlacement::Guideline`; the default changed in r498 (next
+section).
+
+### Packet placement, measured (r498)
+
+Where does an established muxer put Clusters and Blocks? One was
+available on the test machine (`ffmpeg` 9.0.1; no second one was
+installed), and it was asked for 43 files, e.g.
+
+```
+ffmpeg -f lavfi -i testsrc2=size=160x120:rate=25:duration=20 \
+       -f lavfi -i sine=frequency=440:sample_rate=48000:duration=20 \
+       -c:v libvpx-vp9 -g 50 -keyint_min 50 -c:a libopus out.webm
+```
+
+across VP9 / H.264 / Motion JPEG / FFV1 video with Opus (2.5, 20,
+60 ms frames) / AAC / AC-3 / FLAC / PCM audio as Matroska and WebM; key
+frames every 1, 12, 25, 50, 100, 250 and 500 frames; 25, 29.97 and
+60 fps; three reordered frames; audio alone, video alone, subtitles
+alone, SubRip and WebVTT next to video, two audio tracks; `-live 1`,
+output to a pipe (`-f matroska pipe:1`), `-dash 1`,
+`-cluster_time_limit` and `-cluster_size_limit`. Thresholds were then
+located with stream copies (`ffmpeg -i in.mkv -c copy out.mkv`) of
+synthetic files with chosen packet sizes. The written files were read
+with `examples/layout_report.rs` (one line per file: Clusters, key
+frame positions, Block order, offsets, index; `--blocks` lists every
+Block).
+
+| | the measured muxer | this crate before r498 | this crate now (default) |
+|---|---|---|---|
+| Block order | the order the packets reach the muxer (decode order for reordered video); nothing is moved | same | same |
+| packets kept back | one: the most recent audio packet, until the next packet arrives — also with `-live 1` and on a pipe | every audio packet since the last video packet (64 at most), none in the live layout | one, as measured |
+| a video key frame starts a Cluster | when the open Cluster holds more than 4 KiB (4092 bytes: no; 4097: yes), whether or not dependent frames precede it; so every frame of an all-key track over 4 KiB, and none while a Cluster is still small | after any dependent frame of its track; never on an all-key track | as measured |
+| audio ahead of the key frame in its Cluster | the one packet that arrived directly before it (0 or 1 Block, whichever audio track, overlapping the key frame or not) | every held audio frame still sounding at the key frame, up to 4 Blocks in the matrix | as measured |
+| Cluster budgets | 5 s and 5 MiB; 1 s and 32 KiB with `-live 1` or on a pipe; applied to the arriving packet, the waiting audio packet opening the new Cluster | 5 s and 5 MB in every layout, applied to the Block being written | 5 s and 5 MB (RFC 9559 §25.1); 1 s and 32 KiB live; applied as measured |
+| Block before its Cluster's Timestamp | negative offset (a video frame behind the audio packet that opened the Cluster; reordered frames) | same | same |
+| audio and subtitle Blocks | all key frames | same | same |
+| subtitle Blocks | `BlockGroup` with `BlockDuration`, in arrival order | same | same |
+| Cluster sizes | known, also on a pipe (a Cluster is written when complete) | known in files, unknown-size in the live layout (§23.2) | unchanged |
+| `Cues` | with video: video key frames and every subtitle Block, no audio, in both DocTypes; audio alone: one entry per Cluster; `CueRelativePosition` on every entry; none with `-live 1` or on a pipe | WebM as measured; Matroska adds an audio entry every 500 ms (§22.1), audio alone likewise; none live | unchanged |
+
+Then the placement was compared directly: each of 37 files (the 20
+sources of the strict-player matrix and 17 of the files above) was
+stream-copied by the measured muxer and copied by `examples/remux`,
+and the two Cluster lists (Timestamp, Block count, first Block of every
+Cluster) compared.
+
+| mode | identical Cluster lists, before | now | key frames in mid-Cluster: measured / now |
+|---|---|---|---|
+| file | 8 of 37 | 37 of 37 | 0 / 0 |
+| live | 1 of 37 | 35 of 37 | 12 / 13 |
+| a Cluster every 100 ms | 4 of 37 | 37 of 37 | 262 / 262 |
+| a Cluster every 2000 bytes | 4 of 37 | 28 of 37 | 361 / 363 |
+
+The lists that still differ are cut by a byte budget in both files at
+Blocks whose stored size differs by a few bytes (the measured muxer
+re-wraps some Blocks as `BlockGroup`s and counts a `CRC-32` this crate
+does not write into Clusters).
+
+The strict-player matrix again (504 files, same recipe as above; this
+round's sources are 16 WebM and 4 Matroska files, and the layout is
+counted by `examples/layout_report.rs`):
+
+| | before r498 (= `Guideline`) | now (default) |
+|---|---|---|
+| audio Block stored as a non-key frame | 0 | 0 |
+| WebM `Cues` listing audio next to video | 0 | 0 |
+| video key frame in mid-Cluster after dependent frames | 0 | 116 files: 20 of 72 live, 46 of 72 with a Cluster every 100 ms, 50 of 72 with a Cluster every 2000 bytes; 0 of 288 in the four other modes |
+| key frames first in their Cluster / behind audio only / in mid-Cluster | 1506 / 8630 / 0 | 48 / 7890 / 2198 |
+| most Blocks ahead of a key frame at a Cluster start | 4 | 4 (two audio tracks, 100 ms budget) |
+| a Cluster of one Block in mid-file (small budgets) | 42 | 14 |
+| Cluster timestamps going backwards (reordered video, small budgets) | 2 | 4 |
+| `ffprobe`: packets and parameters equal to the source's, no warnings | 504 | 504 |
+| `ffmpeg`: decode from the start and three seek points, no warnings | 504 | 504 |
+| headless Chrome 158, local page: metadata, playback, five seeks | 420 of 420 (the r497 run; not repeated) | 448 of 448 WebM-source files; the 60 without a Duration (live) play and offer no seek range |
+
+The key frames inside Clusters are where the measured muxer leaves
+them under the same budgets (table above): a key frame does not close
+a Cluster of 4 KiB or less. `KeyFramePlacement::Guideline` keeps the
+left column for callers that want every key frame at a Cluster start.
+`tests/mux_key_frame_clusters.rs` pins both placements without the
+tools.
+
+What the matrix found is listed under `[Unreleased]` in the changelog.
+Not covered, because the local tools produce none: Theora (no encoder
+in this build), bitmap subtitles (PGS, VobSub, DVB), laced Blocks and
+EBML / fixed-size lacing written by another muxer, `ContentEncodings`,
+ordered chapters, and files written by a second muxer.
+
+## Track records in `CodecParameters::options`
+
+Two keys, both under the `mkv:` prefix, carry track records that have no
+field in `CodecParameters`; the demuxer sets them and the muxer reads
+them back:
+
+- `mkv:compat_header` — lowercase hex of the Win32 header of a
+  compatibility track, without the codec extradata that follows it: the
+  40-byte `BITMAPINFOHEADER` of `V_MS/VFW/FOURCC`, or the `WAVEFORMATEX`
+  of `A_MS/ACM` (18 bytes, 40 with the EXTENSIBLE extension). The muxer
+  writes it back in front of the extradata while it still names the
+  track's FourCC / `wFormatTag`, so `nBlockAlign`, `biBitCount`,
+  `biSizeImage` and the channel mask survive a copy (a WMA track is
+  undecodable without its `nBlockAlign`).
+- `mkv:uncompressed_fourcc` — 8 hex digits, the `UncompressedFourCC` of
+  a `V_UNCOMPRESSED` track; the muxer writes it when
+  `set_video_uncompressed_fourcc` was not called, and refuses a
+  `V_UNCOMPRESSED` track that has neither.
+
 ## What's NOT implemented
 
-- CRC-32 validation covers Top-Level master elements parsed up front,
-  trailing ones reached through the SeekHead (or, for `Cues`, the opt-in
-  `scan_for_cues()` hunt), and every `Cluster` the demuxer walks to its
-  end through `next_packet` / `seek_to`. A `Cluster` declared with the
-  unknown-size VINT still produces no status (RFC 8794 §11.3.1 needs a
-  bounded body).
+- Concatenated Segments are read forward only: `seek_to`, the Cues /
+  SeekHead audits and `scan_for_cues` address the first Segment, and the
+  per-track typed accessors (`track_audio`, `video_colour`, ...) keep
+  describing the first Segment's `Tracks`. A chained Segment's `Tags`,
+  `Chapters` and `Attachments` are not surfaced (RFC 9559 §23.2 bars the
+  latter two from continuous Segments), and a `ContentEncodings` chain
+  that differs from the first Segment's is not re-derived.
+
+- CRC-32 validation covers Top-Level master elements parsed up front and
+  every `Cluster` the demuxer opens through `next_packet` / `seek_to`; a
+  `Cues` element found after the final Cluster (through its SeekHead entry
+  or the opt-in `scan_for_cues()` hunt) is checksummed too — a leading
+  `CRC-32` child on it validates and surfaces through `crc_status()`
+  exactly the same way the up-front masters do. A `Cluster` declared with the unknown-size
+  VINT still produces no status (RFC 8794 §11.3.1 needs a bounded body).
   The muxer writes a leading `CRC-32` child on every Top-Level master it
   buffers end-to-end before flushing — `Info`, `Tracks`, `Cues`, plus
   `Chapters` and `Attachments` when those are queued. `SeekHead` and
   `Cluster` are deliberately not CRC'd on the mux side: the `SeekHead`
   Cues entry is patched in `write_trailer` (which would invalidate any
-  CRC computed up front), and `Cluster` is streamed with the unknown-size
-  VINT (RFC 8794 §11.3.1's bounded-body requirement).
+  CRC computed up front), and a `Cluster` body goes to the sink as it
+  is written, before a leading `CRC-32` could be known.
 - The reclaimed content-signing quartet (RFC 9559 Appendix A.33..A.36 —
   `ContentSignature` `0x47E3`, `ContentSigKeyID` `0x47E4`, `ContentSigAlgo`
   `0x47E5`, `ContentSigHashAlgo` `0x47E6`) is now decoded and written on both
@@ -2338,6 +2666,136 @@ must sit inside the Section 27.1 valid VINT ID classes. The census is
 what backs the "every element in the RFC 9559 element-ID registry is
 read and written" claim.
 
+## Live streams, growing files, concatenated Segments
+
+`tests/streaming_shapes.rs` builds each of these from the element
+definitions and pins what the demuxer does with it.
+
+- **Unknown sizes.** A Segment and its Clusters may all carry the
+  unknown-size VINT (RFC 9559 §23.2); an unknown-size Cluster inside a
+  bounded Segment ends at the next Top-Level element or at the Segment
+  end. `Void` and stray `CRC-32` elements are stepped over at every
+  level of the tree.
+- **A file that is still being written.** When the Segment (or the
+  Cluster being read) has the unknown size and the input stops partway
+  through an element, `next_packet` reports a clean `Error::Eof`, steps
+  back to the start of that element, and exposes its offset through
+  `MkvDemuxer::incomplete_tail()`. A later `next_packet` re-measures the
+  input and carries on, so a reader following a growing capture gets
+  every packet exactly once (pinned by feeding a live-layout mux to the
+  demuxer 1, 3, 7 and 64 bytes at a time, and by cutting it at every
+  byte). `open` succeeds as soon as the track headers are there, before
+  the first Cluster exists. A bounded Cluster cut short in a bounded
+  Segment is still an error on the strict path (that is damage, not a
+  running writer); the resilient path keeps its prefix as before.
+- **Concatenated Segments** (RFC 9559 §4.5 / §23.2, RFC 8794 §9). When
+  another Matroska / WebM EBML Document follows the Segment — after its
+  declared end, or as the EBML Header that ends an unknown-size Cluster
+  — the packet walk continues into it. Each later Segment's timestamps
+  are converted from its own `TimestampScale` to the stream time base
+  (the first Segment's scale, nearest tick) and shifted to start where
+  the previous Segment ended (its `Duration` when declared, else the
+  furthest packet end). Its tracks map onto the first Segment's streams
+  by `TrackType` + `CodecID`, the same `TrackNumber` first; a mapped
+  stream's `StreamInfo` takes the new picture size / sample rate /
+  channel count / codec configuration record and
+  `stream_params_generation()` moves. A track with no matching stream is
+  not handed out. `segments()` lists every document met (offsets, scale,
+  start on the timeline, track map) and `current_segment()` says which
+  one the walk is in. Seeks address the first Segment; reading on from
+  there walks the same chain again with every Segment keeping its place.
+  A following EBML Document of another DocType ends the stream.
+- **Lacing** (§10.3). All three kinds de-lace; the frames of a lace are
+  spaced by `BlockDuration / frames` when the BlockGroup has one, else
+  by the track's `DefaultDuration` (frame `i` at `i` × the duration in
+  nanoseconds, rounded once — not `i` × a rounded tick count, which
+  drifts on a 21.33 ms frame), else they share the Block's timestamp
+  (the lace says no more). A one-frame lace is read as the one
+  frame it describes. A track's `DefaultDuration` is also the packet
+  duration of Blocks that state none; Block timestamps are always taken
+  as written. A lace whose sizes do not fit the Block is refused — on
+  the resilient path that costs the one Block (`DamageKind::DamagedBlock`),
+  the next element of the same Cluster is read normally.
+
+## Seek landing
+
+`seek_to(stream, pts)` lands on the last key frame of that track at or
+before the target and returns that key frame's timestamp; a target
+before the track's first key frame lands on the first. A track the
+`Cues` do not list — the audio and subtitle tracks of the many files
+that index their video track only — is sought through the other tracks'
+`CuePoint`s: they name the Cluster, and the key-frame pass below finds
+the track's own frame in it (up to 0.0.12 such a seek was refused). The index gets
+the reader close — a `CuePoint` (trust-but-verified on the resilient
+path), or without usable `Cues` the Cluster search — and then Block
+headers are read forward from that landing up to the target, payloads
+stepped over and nothing queued, remembering the track's last key
+frame. That closes the three gaps an index landing leaves: an index
+that lists one key frame per Cluster and track when the Cluster holds
+several, a Cluster search that knows only Cluster Timestamps, and a
+Cluster that starts in the middle of a group of pictures. When no key
+frame lies between the landing and the target, the search starts again
+from an earlier index landing — 1, 2, 4, ... ticks back, then from the
+first Cluster — judging progress by where a pass starts in the file,
+not by the Timestamp the index reports (Clusters may share one). A
+`CuePoint` that names garbage, a truncated Block or a frame that is not
+a key frame is thereby corrected rather than handed out. The work is
+bounded at 65 536 elements per seek; a search that ends without an
+answer (a track with no key frame, the budget spent) leaves the index
+landing in place. From the landing on, `next_packet` returns the file's
+packets in storage order.
+
+`tests/seek_exact.rs` checks this exhaustively — every track, every
+target tick from before the first packet to past the last — on
+self-muxed files with the index at the end, at the front, and absent,
+with Clusters cut every few Blocks, every 100 ms, and at the default
+budget, a video track with one key frame in eight and reordered
+timestamps, an all-key-frame audio track and a sparse subtitle track —
+plus the two shapes the `mux_roundtrip` fuzz target found: Clusters
+sharing a Timestamp, with the key frame in the earlier one.
+
+The extra reads are a few per Block between the index landing and the
+target. A transport that bills every positioned read can keep the
+index-level landing with
+`MkvDemuxer::set_seek_precision(SeekPrecision::Index)`: one jump for a
+`Cues` seek, ~log2(Clusters) probes without `Cues`, at the price of a
+landing that may precede the key frame or start inside a group of
+pictures.
+
+Priming and trim reach a consumer two ways. `CodecDelay` and
+`SeekPreRoll` are listed in `metadata()` as `track:<stream>:codec_delay_ns`,
+`track:<stream>:priming_samples` (audio, at the stream's sample rate)
+and `track:<stream>:seek_pre_roll_ns` when the file states a non-zero
+value, next to the typed `TrackCodecTiming` (`priming_samples(rate)`,
+`seek_pre_roll_samples(rate)`). `DiscardPadding` stays on
+`block_group_meta()` (`trim_samples(rate)` gives the samples to drop
+from the start and the end of the Block). `PacketFlags::discard` is set
+only on a Block with `DiscardPadding` and a `BlockDuration` of 0: the
+RFC does not say whether `BlockDuration` counts the padding, and writers
+store the duration left after the trim (a last 20 ms Opus packet with
+13.5 ms of padding carries `BlockDuration` 7), so "padding at least as
+long as the duration" does not mean "nothing to play".
+
+## Packet timestamps and `CodecDelay`
+
+RFC 9559 §11.2: "When a CodecDelay element is set, its value MUST be
+subtracted from each Block timestamp of that track." A packet's `pts` /
+`dts` are therefore the Block timestamp minus the track's `CodecDelay`
+(rounded to the nearest tick of the stream time base) — the time the
+frame is played at. The first packets of an Opus / AAC / MP3 track
+usually come out slightly negative: content the decoder needs but that
+is not played. `seek_to` targets and landings are in the same terms.
+The muxer is the inverse: a Block is stamped `pts + CodecDelay` for a
+track written with a `CodecDelay` (Opus from the `OpusHead` pre-skip, or
+`set_track_codec_timing`), so the `pts` a caller writes is the `pts`
+any reader reports.
+
+`MkvDemuxer::set_timestamps_as_written(true)` and
+`MkvMuxer::set_timestamps_as_written(true)` switch either side to the
+Block timestamps as stored (what releases up to 0.0.12 did). Tracks
+without `CodecDelay` are the same in both readings. `Cues`, chapter and
+`BlockGroup` records always speak Block timestamps.
+
 ## Robustness
 
 `tests/injection_robustness.rs` pins eighteen attacker-shaped byte
@@ -2383,9 +2841,253 @@ id and lands exactly on the buffer end, and a no-panic / no-backward-seek
 guarantee over arbitrary byte streams and every prefix of a well-formed
 tree.
 
+## Throughput
+
+`cargo bench --bench throughput` (dependency-free; medians) self-muxes
+two shapes and times each stage: an A/V file with large video Blocks
+(40 KiB, 30 per second) interleaved with small audio Blocks (160 bytes
+every 20 ms) — 120 s, 9600 packets, 141.6 MiB — and an audio-only file
+cut into one Cluster per Block, 200 000 Clusters, with the `Cues` at
+the end, at the front, or absent.
+
+**Where the time went.** A counting reader / writer around the file
+showed, before any change:
+
+| stage | calls to the file | time inside those calls |
+|-------|-------------------|-------------------------|
+| demux, A/V file | 9.7 reads + 2.0 seeks per packet | 76 % |
+| demux, one Block per Cluster | 16 reads + 10 seeks per packet | 90 % |
+| open, 200 000 CuePoints | 4.0 M reads + 2.2 M seeks | 92 % |
+| mux, A/V file | 1 write + 1 position query per packet | 73 % |
+| mux, one Block per Cluster | 4 writes + 3 position queries per packet | 89 % |
+
+Parsing was never the cost: every octet group of an element ID or size,
+every "where am I?", every hop over a `Void` was its own system call.
+What was left after that, on the demux side, was copying each Block
+twice (element body into a buffer, then the frame out of it) — and, for
+files whose Clusters state their size (the muxer here writes them
+open-ended; most other writers do not), reading every Cluster twice:
+the check for a leading `CRC-32` child loaded the whole Cluster body
+into memory before looking at its first byte.
+
+**What changed.** The demuxer reads through a window of the input held
+in memory and tracks the position itself (4 KiB after a jump, doubling
+to 64 KiB while reads stay sequential, so a seek probe does not pull in
+a whole window); the muxer collects output in a 64 KiB buffer and
+tracks the write position. An unlaced Block's payload is read from the
+input straight into the buffer the packet owns — one copy, and none
+after it — and is written from the caller's packet without passing
+through an intermediate buffer. Blocks of streams the consumer
+deselected with `set_active_streams` are stepped over unread. The
+`CRC-32` check looks at the first child (16 bytes at most) and only
+when there is a checksum reads the body — in pieces, never held whole,
+through a CRC that consumes eight bytes per step. After:
+1.3 reads per packet on the A/V file, 0.005 reads per packet at one
+Block per Cluster, 96 reads to open the 200 000-CuePoint file.
+
+**Before → after** (aarch64 macOS, SSD, a machine shared with other
+builds: each figure is the median of three runs of the bench, each run
+itself a median of three, the two versions interleaved; packets/s in
+brackets):
+
+| stage | before | after | |
+|-------|--------|-------|---|
+| demux ← file, A/V | 71.0 ms, 1994 MiB/s (135 k) | 15.6 ms, 9077 MiB/s (615 k) | 4.6× |
+| demux ← memory, A/V | 15.2 ms (632 k) | 4.8 ms (2.0 M) | 3.2× |
+| demux ← file, one Block per Cluster, Cues at the end | 4291 ms (47 k) | 76.4 ms (2.6 M) | 56× |
+| demux ← file, one Block per Cluster, no Cues | 1909 ms (105 k) | 33.5 ms (6.0 M) | 57× |
+| demux ← file, A/V, sized Clusters | 82.9 ms (116 k) | 14.7 ms (653 k) | 5.6× |
+| demux ← file, A/V, sized Clusters each with a `CRC-32` | 395 ms (24 k) | 102 ms (94 k) | 3.9× |
+| open, 200 000 CuePoints at the end | 2302 ms | 44.4 ms | 52× |
+| open, 200 000 CuePoints at the front | 2077 ms | 42.0 ms | 50× |
+| open, no Cues | 0.06 ms | 0.01 ms | |
+| mux → file, A/V | 54.6 ms, 2593 MiB/s (176 k) | 35.5 ms, 3989 MiB/s (270 k) | 1.5× |
+| mux → memory, A/V | 21.7 ms (442 k) | 13.1 ms (733 k) | 1.7× |
+| mux → file, one Block per Cluster, Cues at the end | 1613 ms (124 k) | 137 ms (1.46 M) | 12× |
+| mux → file, one Block per Cluster, live layout | 1582 ms (126 k) | 353 ms (567 k) | 4.5× |
+
+The muxed bytes are identical before and after in all four files (the
+bench prints an FNV-1a fingerprint of each; `tests/io_paths.rs` checks
+that no output buffer size changes a byte in any layout). The live
+layout gains less because it hands the sink every packet as soon as it
+is written — one write per packet is its contract. A checksummed
+Cluster still costs a second pass over its bytes (that is what checking
+it means); the pass is now the CRC's speed, about 1.6 GiB/s here, and
+holds 64 KiB instead of the Cluster. The open time with
+an index is now the parse of the index itself (about 0.2 µs per
+CuePoint); without one, open reads the track headers and nothing else.
+
+**The trade-off.** The window and the buffer are 64 KiB each. The
+muxer's buffer is adjustable: `MkvMuxer::with_output_buffer(0)` writes
+every element through as before (one write per element, a position
+query per Block), for a sink that must see each element at once in a
+non-live layout. The default is the faster one.
+
+### Seeks, measured (r494)
+
+The bench also times `seek_to` plus the first packet after it: 2000
+targets in a fixed pseudo-random order over the file, resilient path.
+Same machine, shared with four other builds; medians of three bench
+runs.
+
+| file | index | before | after | |
+|------|-------|--------|-------|---|
+| A/V, 141.6 MiB, 24 Clusters | Cues | 76 µs | 71 µs | |
+| A/V, 141.6 MiB, 24 Clusters | none (live layout) | 10 146 µs | 105 µs | 97× |
+| one Block per Cluster, 200 000 Clusters | Cues | 62–69 µs | 1.8–2.1 µs | 33× |
+| one Block per Cluster, 200 000 Clusters | none | 490 µs | 226 µs | 2.2× |
+
+What was wrong, worst first:
+
+- **Without Cues, every seek searched the file again**, and the last
+  step — from the Cluster below the target to the one after it — read
+  that whole Cluster looking for the next Cluster ID when Clusters have
+  no size (a live capture: megabytes per seek). The demuxer now keeps a
+  map of the Clusters it has met (found by seeks, or passed by the
+  packet walk — at most 65 536 entries, about 3 MiB), with their
+  neighbours, so a later seek starts from the nearest known Clusters
+  and often needs no read at all; and the last step walks the Cluster's
+  children (a header read and a hop each) instead of reading its body.
+  On a 194 MiB live capture with 5-second Clusters of 22 KiB frames, a
+  first seek reads 10–17 MiB (it was 15–26 MiB) and a repeat of it
+  0.1–1.7 MiB (it was 15–26 MiB again). The walk is one small read per
+  Block; `SeekPrecision::Index`, the mode for transports that bill each
+  positioned read, keeps the few large reads instead.
+- **With Cues, every seek scanned the whole index**: a linear pass over
+  the entries of all tracks to find the track's last entry at or before
+  the target. The entries are sorted by (track, time); three binary
+  searches do it. 200 000 CuePoints: 62 µs → 2 µs per seek.
+- The muxer indexed one key frame per Cluster and track. RFC 9559 §22.1
+  asks for every video key frame, every subtitle frame, and audio "once
+  every 500 milliseconds at most"; it now writes that, so a reader that
+  seeks by the index alone lands on the right key frame instead of the
+  first of a 5-second Cluster.
+
+A `CRC-32`-checked Cluster costs a second pass at the CRC's speed; that
+pass now takes sixteen bytes per step instead of eight (74 → 68 ms on
+the 141.6 MiB file with every Cluster checksummed, about 2.5 GiB/s for
+the checksum itself).
+
+Throughput elsewhere is where the previous round left it (this round's
+medians, same bench: mux → file 26–29 ms, demux ← file 10–13 ms, demux
+← memory 3.4–4.4 ms, open with 200 000 CuePoints 24–27 ms); the sized
+Clusters and the measured `Duration` cost one 8-byte patch per Cluster
+and two at the end. Peak memory for a full copy of a 194 MiB file
+(`examples/remux`): 7.1 MiB resident, 4.3 MiB for the live-layout
+source.
+
+### Large files, measured (r497)
+
+`examples/large_file.rs` writes and reads back a synthetic file, one
+phase per run so `/usr/bin/time -l` gives each phase's peak memory.
+Two 2 GiB shapes: **audio** — one track, 17.9 million 120-byte packets
+(99 hours at 20 ms), none flagged as a key frame, 716 000 CuePoints —
+and **A/V** — 24 KiB video frames at 30 fps with a key frame every 2 s
+plus the same audio, 231 000 packets. Same machine as above (aarch64
+macOS, SSD, shared with other builds); before = 0.0.12 + r494.
+
+| | before | after | |
+|---|--------|-------|---|
+| mux, audio | 2.35 s, 7.6 M packets/s | 1.67 s, 10.7 M packets/s | 1.4× |
+| mux, audio, peak memory | 312 MiB | 63 MiB | 5× less |
+| demux, audio | 1.39–1.48 s, 12.5 M packets/s | 1.16 s, 15.4 M packets/s | 1.2× |
+| open, audio (716 000 CuePoints) | 143 ms | 109 ms | |
+| open + demux, audio, peak memory | 515 MiB | 240 MiB | 2.1× less |
+| seek + first packet, audio | 3032 µs | 6.7 µs | 450× |
+| seek + first packet, A/V | 15 118 µs | 47 µs | 320× |
+| mux, A/V | 0.46–0.60 s | 0.49–0.61 s | |
+| demux, A/V | 0.23–0.30 s | 0.22–0.25 s | |
+| A/V, peak memory (mux / demux) | 5.3 / 7.3 MiB | 2.8 / 5.0 MiB | |
+
+r498, the default placement (one waiting audio packet in every file,
+budgets applied on arrival), five runs each: mux, audio 1.70–1.77 s
+(10.1–10.5 M packets/s) → 1.94–1.99 s (9.0–9.3 M packets/s), the copy
+of each packet into the slot it waits in; peak memory 62.8 MiB before
+and after. Mux, A/V 0.38–0.47 → 0.36–0.40 s, peak 2.8 → 2.7 MiB; the
+A/V file's Clusters are the same 1445 (every key frame behind one
+audio Block), the audio file has 71 583 Clusters instead of 71 298.
+
+What was wrong:
+
+- **Seeks walked the file when the audio had no key frame.** A file
+  whose audio Blocks were stored without the `KEY` bit (what this muxer
+  wrote for unflagged packets) gave a seek on the audio track nothing
+  to land on: each one searched Cluster after Cluster for a key frame.
+  Audio Blocks are key frames now, on both sides.
+- **The muxer's index was assembled through a map of small lists**: one
+  heap list per timestamp, two temporary buffers per entry, and the
+  finished element copied once more — 400 bytes of memory per CuePoint
+  at the peak. The records are written out in order through two reused
+  buffers into the one buffer that goes to the file (about 90 bytes per
+  CuePoint, of which 56 are the record). The bytes are the same.
+- **The demuxer kept room for four `CueTrackPositions` per CuePoint**
+  (the first push of a growing list) where nearly every CuePoint has
+  one: 416 bytes instead of 104.
+- Per packet, the muxer compared the stream's codec name against three
+  strings; the answers are worked out once per stream.
+
+## Bounds on hostile input
+
+- **Sizes before allocation.** Every element body is read through a
+  reader bounded by the bytes the input has; a Block payload is checked
+  against the input length (measured, and re-measured only when the
+  declared end lies past the last measure) before its buffer is
+  allocated, so a declared size of 2^40 costs an error and no memory.
+- **Sizes against the parent.** A Block declared to run past its bounded
+  Cluster or its BlockGroup is refused before it is read or stepped
+  over; it can neither take the following elements as payload nor leave
+  the reader beyond them. On the resilient path the same holds for
+  every element the packet walk steps over: one that claims to run past
+  its Cluster or the Segment is damage, and the walk resynchronises on
+  the next Cluster instead of following the size out of the file (which
+  used to end the stream without a word).
+- **Checksums.** A `CRC-32` check never holds the element: the body is
+  hashed in 64 KiB pieces. A Cluster declared to run past the Segment
+  is not checked, and the bytes re-read for Cluster checks are budgeted
+  at twice the Segment's size, so Clusters forged to overlap cannot
+  have the same bytes hashed once per Cluster header.
+- **Depth.** The two recursive elements are capped (`SimpleTag` 16
+  levels, `ChapterAtom` 64); nothing else recurses.
+- **Counts.** What grows with the number of elements rather than with
+  the bytes being handed out is capped: 65 536 Cluster records and
+  per-Cluster CRC checks, 4 194 304 CuePoints, 65 536 Seek entries,
+  16 MiB of retained `EncryptedBlock` payload, 4096 retained damage
+  events (`damage_events_total()` keeps counting), 4096 audit findings.
+  A stream that never ends, or one made of nothing but empty Clusters,
+  therefore reads in constant memory.
+- **Resynchronisation.** After damage the resilient reader scans
+  forward for the next vetted Top-Level element (in practice the next
+  Cluster ID) from one byte past the failure and never before the last
+  accepted recovery point. The scan takes 512 bytes first and doubles
+  while it finds nothing, so dense damage — a recovery point every few
+  bytes — is not paid for a full chunk at a time: on inputs made of
+  nothing but Cluster IDs followed by junk, in three variations, the
+  whole demux reads less than four times the input, and four times the
+  damage costs four times the reading (`tests/io_paths.rs`). A Block
+  whose element is whole but whose contents do not parse costs that
+  Block only.
+- **Seek work.** A Cues-less seek is capped at 96 probes; the key-frame
+  search after any seek at 65 536 elements over at most 72 passes.
+
+`tests/io_paths.rs` pins the forged-size refusal, the record cap on a
+70 000-Cluster file and the damage-event cap on 5000 damaged Clusters;
+`tests/streaming_shapes.rs` sweeps 6000 generated lace bodies through
+both open modes.
+
 ## Fuzzing
 
-A cargo-fuzz harness for the demuxer lives in `fuzz/`. It drives
+Two cargo-fuzz targets live in `fuzz/`. `mux_roundtrip` turns its input
+into a stream set, a layout (index at the end, at the front in reserved
+space, or the live layout), a lacing mode, Cluster budgets and a packet
+schedule, muxes it twice (buffered and write-through — the bytes must
+match), reads it back through the strict and the resilient demuxer
+(every packet's bytes, timestamp and key flag on its stream in write
+order, laced or not; no damage events on the muxer's own output),
+and then seeks: on every stream with a key frame, `seek_to` must return
+the timestamp of the last key frame at or before the target and the
+stream's next packet must be that key frame.
+
+The `demux` target feeds arbitrary bytes to the demuxer. It drives
 `demux::open`, drains up to 256 packets via `next_packet`, and exercises
 the `seek_to` cluster pre-open path — over arbitrary bytes — against the
 contract that no call panics, aborts, integer-overflows (in a debug
